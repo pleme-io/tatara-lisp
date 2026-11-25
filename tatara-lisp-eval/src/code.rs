@@ -40,6 +40,11 @@ use tatara_lisp::{Atom, Span, Spanned, SpannedForm};
 
 use crate::value::Value;
 
+pub(crate) const QUOTE: &str = "quote";
+pub(crate) const QUASIQUOTE: &str = "quasiquote";
+pub(crate) const UNQUOTE: &str = "unquote";
+pub(crate) const UNQUOTE_SPLICE: &str = "unquote-splice";
+
 /// Lower a Spanned tree to a Value tree for macro-time manipulation.
 /// Quote / quasiquote / unquote / unquote-splice are encoded as
 /// 2-element lists with the corresponding head symbol so macros can
@@ -49,13 +54,13 @@ pub fn spanned_to_value(s: &Spanned) -> Value {
         SpannedForm::Nil => Value::Nil,
         SpannedForm::Atom(a) => atom_to_value(a),
         SpannedForm::List(xs) => Value::list(xs.iter().map(spanned_to_value)),
-        SpannedForm::Quote(inner) => wrap_with_head_symbol("quote", spanned_to_value(inner)),
+        SpannedForm::Quote(inner) => wrap_with_head_symbol(QUOTE, spanned_to_value(inner)),
         SpannedForm::Quasiquote(inner) => {
-            wrap_with_head_symbol("quasiquote", spanned_to_value(inner))
+            wrap_with_head_symbol(QUASIQUOTE, spanned_to_value(inner))
         }
-        SpannedForm::Unquote(inner) => wrap_with_head_symbol("unquote", spanned_to_value(inner)),
+        SpannedForm::Unquote(inner) => wrap_with_head_symbol(UNQUOTE, spanned_to_value(inner)),
         SpannedForm::UnquoteSplice(inner) => {
-            wrap_with_head_symbol("unquote-splice", spanned_to_value(inner))
+            wrap_with_head_symbol(UNQUOTE_SPLICE, spanned_to_value(inner))
         }
     }
 }
@@ -77,8 +82,18 @@ fn atom_to_value(a: &Atom) -> Value {
     }
 }
 
-fn wrap_with_head_symbol(head: &'static str, inner: Value) -> Value {
+pub(crate) fn wrap_with_head_symbol(head: &'static str, inner: Value) -> Value {
     Value::list(vec![Value::Symbol(crate::interner::intern(head)), inner])
+}
+
+fn quote_family_form(head: &str) -> Option<fn(Box<Spanned>) -> SpannedForm> {
+    match head {
+        QUOTE => Some(SpannedForm::Quote),
+        QUASIQUOTE => Some(SpannedForm::Quasiquote),
+        UNQUOTE => Some(SpannedForm::Unquote),
+        UNQUOTE_SPLICE => Some(SpannedForm::UnquoteSplice),
+        _ => None,
+    }
 }
 
 /// Lift a Value back into a Spanned tree, stamping every node with
@@ -110,25 +125,13 @@ pub fn value_to_spanned(v: &Value, span: Span) -> Result<Spanned, String> {
             SpannedForm::Atom(Atom::Keyword(s.to_string())),
         )),
         Value::List(xs) => {
-            // Detect head-symbol-wrapped forms: (quote x) / (quasiquote x) /
-            // (unquote x) / (unquote-splice x).
             if xs.len() == 2 {
-                if let Value::Symbol(head) = &xs[0] {
-                    let inner_spanned = value_to_spanned(&xs[1], span)?;
-                    let lifted = match head.as_ref() {
-                        "quote" => Some(SpannedForm::Quote(Box::new(inner_spanned.clone()))),
-                        "quasiquote" => {
-                            Some(SpannedForm::Quasiquote(Box::new(inner_spanned.clone())))
-                        }
-                        "unquote" => Some(SpannedForm::Unquote(Box::new(inner_spanned.clone()))),
-                        "unquote-splice" => {
-                            Some(SpannedForm::UnquoteSplice(Box::new(inner_spanned.clone())))
-                        }
-                        _ => None,
-                    };
-                    if let Some(form) = lifted {
-                        return Ok(Spanned::new(span, form));
-                    }
+                if let Some(form) = match &xs[0] {
+                    Value::Symbol(head) => quote_family_form(head),
+                    _ => None,
+                } {
+                    let inner = value_to_spanned(&xs[1], span)?;
+                    return Ok(Spanned::new(span, form(Box::new(inner))));
                 }
             }
             let children: Result<Vec<Spanned>, String> =

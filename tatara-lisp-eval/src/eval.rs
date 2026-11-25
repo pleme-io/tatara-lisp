@@ -863,24 +863,7 @@ impl<H: 'static> Interpreter<H> {
     }
 
     fn expand_inside_quasiquote(&mut self, form: &Spanned, host: &mut H) -> Result<Spanned> {
-        match &form.form {
-            SpannedForm::Unquote(inner) => Ok(Spanned::new(
-                form.span,
-                SpannedForm::Unquote(Box::new(self.expand_recursive(inner, host)?)),
-            )),
-            SpannedForm::UnquoteSplice(inner) => Ok(Spanned::new(
-                form.span,
-                SpannedForm::UnquoteSplice(Box::new(self.expand_recursive(inner, host)?)),
-            )),
-            SpannedForm::List(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.expand_inside_quasiquote(item, host)?);
-                }
-                Ok(Spanned::new(form.span, SpannedForm::List(out)))
-            }
-            _ => Ok(form.clone()),
-        }
+        expand_quasiquote_body(form, 0, &mut |inner| self.expand_recursive(inner, host))
     }
 
     /// Expand a single macro call: bind macro params to lowered Value
@@ -1309,8 +1292,9 @@ fn quoted_value(inner: &Spanned) -> Value {
 /// Evaluate a quasiquoted form — unlike `quote`, `,expr` inside the form
 /// is evaluated and substituted, and `,@expr` splices the evaluated list
 /// into the enclosing list. Atoms lower to their runtime `Value`
-/// equivalents (Symbol → Value::Symbol, etc.). Nested quasiquote is not
-/// supported in v1 — it is returned as an opaque `Value::Sexp` literal.
+/// equivalents (Symbol → Value::Symbol, etc.). A nested quote form is the
+/// list `(quasiquote x)`, `(quote x)`, `(unquote x)` or `(unquote-splice x)`,
+/// and only an unquote at the outermost level is evaluated.
 fn quasiquote_eval<H: 'static>(
     form: &Spanned,
     env: &mut Env,
@@ -1318,31 +1302,60 @@ fn quasiquote_eval<H: 'static>(
     expander: &SpannedExpander,
     host: &mut H,
 ) -> Result<Value> {
+    quasiquote_at(form, 0, env, registry, expander, host)
+}
+
+fn quasiquote_at<H: 'static>(
+    form: &Spanned,
+    level: usize,
+    env: &mut Env,
+    registry: &FnRegistry<H>,
+    expander: &SpannedExpander,
+    host: &mut H,
+) -> Result<Value> {
+    use crate::code::{wrap_with_head_symbol, QUASIQUOTE, QUOTE, UNQUOTE, UNQUOTE_SPLICE};
     match &form.form {
-        SpannedForm::Unquote(inner) => eval_in(env, registry, expander, inner, host),
-        SpannedForm::UnquoteSplice(_) => Err(EvalError::bad_form(
+        SpannedForm::Unquote(inner) if level == 0 => eval_in(env, registry, expander, inner, host),
+        SpannedForm::UnquoteSplice(_) if level == 0 => Err(EvalError::bad_form(
             "unquote-splice",
             "`,@` only valid directly inside a list",
             form.span,
         )),
+        SpannedForm::Unquote(inner) => Ok(wrap_with_head_symbol(
+            UNQUOTE,
+            quasiquote_at(inner, level - 1, env, registry, expander, host)?,
+        )),
+        SpannedForm::UnquoteSplice(inner) => Ok(wrap_with_head_symbol(
+            UNQUOTE_SPLICE,
+            quasiquote_at(inner, level - 1, env, registry, expander, host)?,
+        )),
+        SpannedForm::Quasiquote(inner) => Ok(wrap_with_head_symbol(
+            QUASIQUOTE,
+            quasiquote_at(inner, level + 1, env, registry, expander, host)?,
+        )),
+        SpannedForm::Quote(inner) => Ok(wrap_with_head_symbol(
+            QUOTE,
+            quasiquote_at(inner, level, env, registry, expander, host)?,
+        )),
         SpannedForm::List(items) => {
             let mut out: Vec<Value> = Vec::with_capacity(items.len());
             for item in items {
-                if let SpannedForm::UnquoteSplice(inner) = &item.form {
-                    let v = eval_in(env, registry, expander, inner, host)?;
-                    match v {
-                        Value::List(xs) => out.extend(xs.iter().cloned()),
-                        Value::Nil => {}
-                        other => {
-                            return Err(EvalError::type_mismatch(
-                                "list",
-                                other.type_name(),
-                                item.span,
-                            ))
+                match &item.form {
+                    SpannedForm::UnquoteSplice(inner) if level == 0 => {
+                        let v = eval_in(env, registry, expander, inner, host)?;
+                        match v {
+                            Value::List(xs) => out.extend(xs.iter().cloned()),
+                            Value::Nil => {}
+                            other => {
+                                return Err(EvalError::type_mismatch(
+                                    "list",
+                                    other.type_name(),
+                                    item.span,
+                                ))
+                            }
                         }
                     }
-                } else {
-                    out.push(quasiquote_eval(item, env, registry, expander, host)?);
+                    _ => out.push(quasiquote_at(item, level, env, registry, expander, host)?),
                 }
             }
             if out.is_empty() {
@@ -1360,12 +1373,6 @@ fn quasiquote_eval<H: 'static>(
             Atom::Float(n) => Value::Float(*n),
             Atom::Bool(b) => Value::Bool(*b),
         }),
-        // Inside quasiquote, an inner `quote` is preserved structurally —
-        // we treat it as an opaque literal subtree so downstream consumers
-        // can see it as a source form if they care.
-        SpannedForm::Quote(_) | SpannedForm::Quasiquote(_) => {
-            Ok(Value::Sexp(form.to_sexp(), form.span))
-        }
     }
 }
 
@@ -3043,29 +3050,48 @@ fn expand_inside_quasiquote_with<H: 'static>(
     parent_env: &Env,
     host: &mut H,
 ) -> Result<Spanned> {
+    expand_quasiquote_body(form, 0, &mut |inner| {
+        expand_recursive_with(inner, registry, expander, parent_env, host)
+    })
+}
+
+fn expand_quasiquote_body(
+    form: &Spanned,
+    level: usize,
+    expand: &mut dyn FnMut(&Spanned) -> Result<Spanned>,
+) -> Result<Spanned> {
+    let wrap = |make: fn(Box<Spanned>) -> SpannedForm, inner: Spanned| {
+        Ok(Spanned::new(form.span, make(Box::new(inner))))
+    };
     match &form.form {
-        SpannedForm::Unquote(inner) => Ok(Spanned::new(
-            form.span,
-            SpannedForm::Unquote(Box::new(expand_recursive_with(
-                inner, registry, expander, parent_env, host,
-            )?)),
-        )),
-        SpannedForm::UnquoteSplice(inner) => Ok(Spanned::new(
-            form.span,
-            SpannedForm::UnquoteSplice(Box::new(expand_recursive_with(
-                inner, registry, expander, parent_env, host,
-            )?)),
-        )),
+        SpannedForm::Unquote(inner) if level == 0 => wrap(SpannedForm::Unquote, expand(inner)?),
+        SpannedForm::UnquoteSplice(inner) if level == 0 => {
+            wrap(SpannedForm::UnquoteSplice, expand(inner)?)
+        }
+        SpannedForm::Unquote(inner) => wrap(
+            SpannedForm::Unquote,
+            expand_quasiquote_body(inner, level - 1, expand)?,
+        ),
+        SpannedForm::UnquoteSplice(inner) => wrap(
+            SpannedForm::UnquoteSplice,
+            expand_quasiquote_body(inner, level - 1, expand)?,
+        ),
+        SpannedForm::Quasiquote(inner) => wrap(
+            SpannedForm::Quasiquote,
+            expand_quasiquote_body(inner, level + 1, expand)?,
+        ),
+        SpannedForm::Quote(inner) => wrap(
+            SpannedForm::Quote,
+            expand_quasiquote_body(inner, level, expand)?,
+        ),
         SpannedForm::List(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(expand_inside_quasiquote_with(
-                    item, registry, expander, parent_env, host,
-                )?);
+                out.push(expand_quasiquote_body(item, level, expand)?);
             }
             Ok(Spanned::new(form.span, SpannedForm::List(out)))
         }
-        _ => Ok(form.clone()),
+        SpannedForm::Nil | SpannedForm::Atom(_) => Ok(form.clone()),
     }
 }
 

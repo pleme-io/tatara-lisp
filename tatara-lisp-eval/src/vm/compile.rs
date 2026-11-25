@@ -314,19 +314,56 @@ impl<'a> Compiler<'a> {
     /// structural error (matches the tree-walker's behavior). Lists
     /// without splice points become `MakeList(N)` over compiled
     /// items. Lists with splice points are split on the splices and
-    /// glued together with native `append`. Nested quasi-quote is
-    /// passed through as an opaque `Value::Sexp` (matches the
-    /// tree-walker; nested QQ in tatara-lisp v1 is intentionally
-    /// limited).
+    /// glued together with native `append`. A nested quote form builds
+    /// the list the tree-walker's `quasiquote_eval` builds, and only an
+    /// unquote at the outermost level is compiled as code.
     fn compile_quasiquote(&mut self, form: &Spanned, qq_span: Span) -> Result<(), CompileError> {
+        self.compile_quasiquote_at(form, 0, qq_span)
+    }
+
+    fn compile_quasiquote_head(
+        &mut self,
+        head: &str,
+        inner: &Spanned,
+        level: usize,
+        span: Span,
+        qq_span: Span,
+    ) -> Result<(), CompileError> {
+        self.emit_const(Value::Symbol(crate::interner::intern(head)), span);
+        self.compile_quasiquote_at(inner, level, qq_span)?;
+        self.emit_op(Op::MakeList(2), span);
+        Ok(())
+    }
+
+    fn compile_quasiquote_at(
+        &mut self,
+        form: &Spanned,
+        level: usize,
+        qq_span: Span,
+    ) -> Result<(), CompileError> {
+        use crate::code::{QUASIQUOTE, QUOTE, UNQUOTE, UNQUOTE_SPLICE};
         match &form.form {
             // Top-level unquote — evaluate the inner expression and
             // push its value (single element).
-            SpannedForm::Unquote(inner) => self.compile_form(inner, /*tail=*/ false),
-            SpannedForm::UnquoteSplice(_) => Err(CompileError::bad(
+            SpannedForm::Unquote(inner) if level == 0 => {
+                self.compile_form(inner, /*tail=*/ false)
+            }
+            SpannedForm::UnquoteSplice(_) if level == 0 => Err(CompileError::bad(
                 form.span,
                 "`,@` only valid directly inside a quasi-quoted list",
             )),
+            SpannedForm::Unquote(inner) => {
+                self.compile_quasiquote_head(UNQUOTE, inner, level - 1, form.span, qq_span)
+            }
+            SpannedForm::UnquoteSplice(inner) => {
+                self.compile_quasiquote_head(UNQUOTE_SPLICE, inner, level - 1, form.span, qq_span)
+            }
+            SpannedForm::Quasiquote(inner) => {
+                self.compile_quasiquote_head(QUASIQUOTE, inner, level + 1, form.span, qq_span)
+            }
+            SpannedForm::Quote(inner) => {
+                self.compile_quasiquote_head(QUOTE, inner, level, form.span, qq_span)
+            }
             SpannedForm::Nil => {
                 self.emit_op(Op::Nil, form.span);
                 Ok(())
@@ -350,14 +387,7 @@ impl<'a> Compiler<'a> {
                 self.emit_op(Op::Nil, form.span);
                 Ok(())
             }
-            SpannedForm::List(items) => self.compile_qq_list(items, form.span, qq_span),
-            // Inner (quote …) / (quasiquote …) — preserve as opaque
-            // Sexp literal (matches tree-walker semantics).
-            SpannedForm::Quote(_) | SpannedForm::Quasiquote(_) => {
-                let v = Value::Sexp(form.to_sexp(), form.span);
-                self.emit_const(v, form.span);
-                Ok(())
-            }
+            SpannedForm::List(items) => self.compile_qq_list(items, level, form.span, qq_span),
         }
     }
 
@@ -369,16 +399,18 @@ impl<'a> Compiler<'a> {
     fn compile_qq_list(
         &mut self,
         items: &[Spanned],
+        level: usize,
         list_span: Span,
         qq_span: Span,
     ) -> Result<(), CompileError> {
         // Fast path: no splices anywhere — single MakeList.
-        let has_splice = items
-            .iter()
-            .any(|it| matches!(&it.form, SpannedForm::UnquoteSplice(_)));
+        let has_splice = level == 0
+            && items
+                .iter()
+                .any(|it| matches!(&it.form, SpannedForm::UnquoteSplice(_)));
         if !has_splice {
             for item in items {
-                self.compile_quasiquote(item, qq_span)?;
+                self.compile_quasiquote_at(item, level, qq_span)?;
             }
             self.emit_op(Op::MakeList(items.len()), list_span);
             return Ok(());

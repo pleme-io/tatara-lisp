@@ -118,6 +118,64 @@ impl fmt::Display for MapKey {
     }
 }
 
+impl MapKey {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Nil => 0,
+            Self::Bool(_) => 1,
+            Self::Int(_) | Self::Float(_) => 2,
+            Self::Str(_) => 3,
+            Self::Symbol(_) => 4,
+            Self::Keyword(_) => 5,
+        }
+    }
+
+    fn number(&self) -> f64 {
+        match self {
+            Self::Int(n) => *n as f64,
+            Self::Float(bits) => f64::from_bits(*bits),
+            _ => 0.0,
+        }
+    }
+
+    fn numbers(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let (x, y) = (self.number(), other.number());
+        x.is_nan()
+            .cmp(&y.is_nan())
+            .then_with(|| match (self, other) {
+                (Self::Int(m), Self::Int(n)) => m.cmp(n),
+                _ => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+            })
+            .then_with(|| matches!(self, Self::Float(_)).cmp(&matches!(other, Self::Float(_))))
+            .then_with(|| match (self, other) {
+                (Self::Float(p), Self::Float(q)) => p.cmp(q),
+                _ => Ordering::Equal,
+            })
+    }
+}
+
+impl Ord for MapKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank()
+            .cmp(&other.rank())
+            .then_with(|| match (self, other) {
+                (Self::Bool(x), Self::Bool(y)) => x.cmp(y),
+                (Self::Str(x), Self::Str(y))
+                | (Self::Symbol(x), Self::Symbol(y))
+                | (Self::Keyword(x), Self::Keyword(y)) => x.as_ref().cmp(y.as_ref()),
+                (Self::Nil, Self::Nil) => std::cmp::Ordering::Equal,
+                _ => self.numbers(other),
+            })
+    }
+}
+
+impl PartialOrd for MapKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// State of a `Value::Promise`. Created Pending wrapping a thunk
 /// (always a unary closure of zero args); on first force, the thunk
 /// runs and the result replaces the state with `Forced(value)`. All
@@ -300,11 +358,8 @@ impl fmt::Display for Value {
                 f.write_str(")")
             }
             Self::Map(m) => {
-                // Render as `{k v k v ...}` — Clojure-style. Order is
-                // not guaranteed (HashMap), so consumers that need
-                // determinism should sort keys themselves.
                 f.write_str("{")?;
-                for (i, (k, v)) in m.iter().enumerate() {
+                for (i, (k, v)) in m.sorted_iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
                     }

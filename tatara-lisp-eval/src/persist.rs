@@ -243,6 +243,12 @@ impl Map {
         self.0.iter()
     }
 
+    pub fn sorted_iter(&self) -> impl Iterator<Item = (&MapKey, &Value)> + '_ {
+        let mut entries: Vec<(&MapKey, &Value)> = self.0.iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        entries.into_iter()
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &MapKey> + '_ {
         self.0.keys()
     }
@@ -281,6 +287,6 @@ impl From<std::collections::HashMap<MapKey, Value>> for Map {
 
 impl fmt::Debug for Map {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(self.0.iter()).finish()
+        f.debug_map().entries(self.sorted_iter()).finish()
     }
 }

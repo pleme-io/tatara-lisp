@@ -9,6 +9,10 @@ on:
         description: "patch | minor | major"
         required: false
         default: patch
+      blue-conformance:
+        description: "nix | cargo"
+        required: false
+        default: nix
 
 jobs:
   resolve:
@@ -18,16 +22,24 @@ jobs:
     name: blue's suite against this candidate
     needs: resolve
     runs-on: ${{ needs.resolve.outputs.runner }}
+    env:
+      BLUE_CONFORMANCE: ${{ inputs.blue-conformance || vars.BLUE_CONFORMANCE || 'nix' }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: tatara-lisp
       - uses: actions/checkout@v4
+        if: env.BLUE_CONFORMANCE == 'cargo'
         with:
           repository: pleme-io/blue
           path: blue
       - uses: DeterminateSystems/nix-installer-action@main
+      - name: blue's conformance on the candidate tatara-lisp, built in the nix store
+        if: env.BLUE_CONFORMANCE == 'nix'
+        working-directory: tatara-lisp
+        run: nix build --no-link -L --override-input blue github:pleme-io/blue .#packages.x86_64-linux.blue-conformance
       - name: blue's whole test suite, conformance included, on the candidate tatara-lisp-eval
+        if: env.BLUE_CONFORMANCE == 'cargo'
         working-directory: blue
         run: |
           nix develop -c sh -c "cargo update -p tatara-lisp-eval -p tatara-lisp -p tatara-lisp-derive --config 'patch.crates-io.tatara-lisp-eval.path=\"../tatara-lisp/tatara-lisp-eval\"' --config 'patch.crates-io.tatara-lisp.path=\"../tatara-lisp/tatara-lisp\"' --config 'patch.crates-io.tatara-lisp-derive.path=\"../tatara-lisp/tatara-lisp-derive\"' && cargo test --workspace --no-fail-fast --config 'patch.crates-io.tatara-lisp-eval.path=\"../tatara-lisp/tatara-lisp-eval\"' --config 'patch.crates-io.tatara-lisp.path=\"../tatara-lisp/tatara-lisp\"' --config 'patch.crates-io.tatara-lisp-derive.path=\"../tatara-lisp/tatara-lisp-derive\"'"

@@ -12,6 +12,12 @@
     # Follows substrate's pin rather than carrying its own, per the
     # no-rev-pin doctrine — one fenix in the closure, no skew.
     fenix.follows = "substrate/fenix";
+    blue = {
+      url = "github:pleme-io/blue";
+      inputs.substrate.follows = "substrate";
+      inputs.crate2nix.follows = "crate2nix";
+      inputs.flake-utils.follows = "flake-utils";
+    };
   };
 
   outputs = {
@@ -21,6 +27,7 @@
     flake-utils,
     substrate,
     fenix,
+    blue,
   }: let
     # Substrate's baseline workspace-release outputs (packages.tatara-lisp,
     # apps.{bump,release,check-all,regenerate-cargo-nix}, devShells, etc).
@@ -136,6 +143,15 @@
       packages.image = image;
 
       packages.tatara-keywords = tatara-keywords;
+
+      packages.blue-conformance = (blue.lib.rustTests substrate.outPath system).against {
+        root = self;
+        crates = {
+          tatara-lisp = "tatara-lisp";
+          tatara-lisp-eval = "tatara-lisp-eval";
+          tatara-lisp-derive = "tatara-lisp-derive";
+        };
+      } { };
 
       apps.tatara-script = {
         type = "app";

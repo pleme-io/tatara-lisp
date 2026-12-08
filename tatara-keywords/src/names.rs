@@ -281,6 +281,178 @@ pub fn phantoms(c: &Corpus) -> Vec<String> {
         .collect()
 }
 
+/// The `references:` list of each bolded vocabulary row, keyed by folded word.
+///
+/// The row body carries `` `references:` a, b, c `` terminated by a period, an
+/// em-dash or the row's end. Tokens are single words; multi-word tails and
+/// empty tokens are dropped. A row without a `references:` marker simply does
+/// not appear — absence of edges is the ORPHAN rule's question, not this one's.
+#[must_use]
+pub fn references_by_row(src: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in src.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("| **") else {
+            continue;
+        };
+        let Some((word, body)) = rest.split_once("**") else {
+            continue;
+        };
+        let word = word.split('(').next().unwrap_or(word).trim();
+        if word.is_empty() || word.contains(' ') {
+            continue;
+        }
+        let Some(at) = line.find("`references:`") else {
+            continue;
+        };
+        let tail = &line[at + "`references:`".len()..];
+        // The list ends at the first sentence period, em-dash or row edge —
+        // whatever follows is prose about the edges, not more edges.
+        let list = tail
+            .split(['.', '—', '|'])
+            .next()
+            .unwrap_or_default();
+        let refs: Vec<String> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.contains(' '))
+            .map(str::to_string)
+            .collect();
+        if !refs.is_empty() {
+            out.entry(fold(word)).or_default().extend(refs);
+        }
+    }
+    out
+}
+
+/// Every dependency name a bidama repo's `Bluefile`s declare, folded.
+///
+/// Walks `<root>/bidama-<word>/` for files named `Bluefile` (the root one and
+/// any nested level's) and collects the first quoted token of each `needs(`
+/// line — the dependency's package name, per AUTHORING's "one literal
+/// `needs(...)` per dependency". A repo with no Bluefile yields nothing, which
+/// the caller treats as "not a bidama package" by checking the directory first.
+fn needs_of_repo(root: &Path, word: &str) -> Vec<String> {
+    let repo = root.join(format!("bidama-{}", fold(word)));
+    let mut out = Vec::new();
+    let mut stack = vec![repo];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if entry.file_name() == "Bluefile" {
+                if let Ok(src) = std::fs::read_to_string(&path) {
+                    for line in src.lines() {
+                        let t = line.trim_start();
+                        if !t.starts_with("needs(") {
+                            continue;
+                        }
+                        let mut rest = &t["needs(".len()..];
+                        while let Some(open) = rest.find('"') {
+                            rest = &rest[open + 1..];
+                            let Some(close) = rest.find('"') else { break };
+                            let name = &rest[..close];
+                            rest = &rest[close + 1..];
+                            if !name.is_empty() {
+                                out.push(fold(name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One edge-mirror disagreement: a semantic edge with no build edge, or a
+/// build edge to a registered name with no semantic edge. The message is the
+/// remediation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeMirror {
+    pub word: String,
+    pub detail: String,
+}
+
+/// The ontology's mirror law, checked: `references:` edges and Bluefile
+/// `needs` edges name the same relationships.
+///
+/// Scoped to words that ARE bidama packages, in both directions:
+/// - a `references:` name that has its own `bidama-<name>` repo must appear in
+///   the word's `needs` — citing a dependency you do not declare is drift;
+/// - a `needs` entry that is itself a REGISTERED name (a `## Naming` row, per
+///   the corpus) must appear in the word's `references` — declaring a
+///   dependency on a named primitive without the semantic edge is drift.
+///
+/// `needs` entries that are not registered names (plain library bidamas like
+/// `retsu`) are skipped on the reverse leg: a mechanical dep with no registry
+/// row has no semantic edge to forget. **Tier: corpus-caught** — the tool
+/// reads two files and does set arithmetic; nothing here is compile-time.
+///
+/// # Errors
+/// Propagates filesystem errors from reading the vocabulary table.
+pub fn edge_mirror(
+    root: &Path,
+    corpus: &Corpus,
+    vocabulary_src: &str,
+) -> std::io::Result<Vec<EdgeMirror>> {
+    let mut out = Vec::new();
+    for (word, refs) in references_by_row(vocabulary_src) {
+        if !root.join(format!("bidama-{word}")).is_dir() {
+            continue;
+        }
+        let needs = needs_of_repo(root, &word);
+        for r in &refs {
+            let fr = fold(r);
+            if root.join(format!("bidama-{fr}")).is_dir() && !needs.contains(&fr) {
+                out.push(EdgeMirror {
+                    word: word.clone(),
+                    detail: format!(
+                        "references `{r}`, which has a bidama repo, but no Bluefile \
+                         needs it — declare the dependency or drop the edge"
+                    ),
+                });
+            }
+        }
+        for n in &needs {
+            let registered = corpus
+                .sightings
+                .get(n)
+                .is_some_and(|s| s.iter().any(|(sf, _)| *sf == Surface::Registry));
+            if registered && !refs.iter().any(|r| fold(r) == *n) {
+                out.push(EdgeMirror {
+                    word: word.clone(),
+                    detail: format!(
+                        "needs `{n}`, a registered name, but its `references:` list \
+                         does not name it — add the semantic edge"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Registered names with no family: `## Naming` rows that no family's Members
+/// cell holds. The ontology's orphan check, reported as a ratcheted count —
+/// the registry predates the family table, so the honest gate is a cap that
+/// only falls, never a demand for zero on day one.
+#[must_use]
+pub fn orphan_words(corpus: &Corpus) -> Vec<String> {
+    corpus
+        .sightings
+        .iter()
+        .filter(|(_, seen)| {
+            let s: BTreeSet<Surface> = seen.iter().map(|(sf, _)| *sf).collect();
+            s.contains(&Surface::Registry) && !s.contains(&Surface::FamilyMember)
+        })
+        .map(|(w, _)| w.clone())
+        .collect()
+}
+
 // ── The scanners ───────────────────────────────────────────────────
 //
 // Parsing is PURE over `&str` and the directory walk is thin, so every
@@ -1364,6 +1536,121 @@ Some prose between the tables.
             read_table(Some(&f.base.join("docs/DOCS.md"))).as_deref(),
             Some("index\n")
         );
+    }
+
+    // ── edge-mirror and orphans ─────────────────────────────────────
+
+    #[test]
+    fn references_lists_are_parsed_up_to_the_prose() {
+        let src = "| **holofote** | … `references:` kotae, handan, shikumi. Tier-honest: … |\n\
+                   | **saiban** | … `references:` handan, ran — explanation continues |\n\
+                   | **noedges** | a row with no references marker |\n\
+                   | **empty** | … `references:` — none yet |";
+        let m = references_by_row(src);
+        assert_eq!(
+            m.get("holofote").map(|v| v.as_slice()),
+            Some(
+                &["kotae".to_string(), "handan".to_string(), "shikumi".to_string()][..]
+            )
+        );
+        assert_eq!(
+            m.get("saiban").map(|v| v.as_slice()),
+            Some(&["handan".to_string(), "ran".to_string()][..])
+        );
+        assert!(!m.contains_key("noedges"));
+        assert!(!m.contains_key("empty"), "an empty list reserves nothing");
+    }
+
+    /// RED RUN for the forward leg: a references edge with no needs edge is a
+    /// violation, and the remediation names both fixes.
+    #[test]
+    fn a_reference_without_a_needs_is_reported() {
+        let base =
+            std::env::temp_dir().join(format!("edge-mirror-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("bidama-alpha")).unwrap();
+        std::fs::create_dir_all(base.join("bidama-beta")).unwrap();
+        // alpha references beta but declares nothing.
+        let vocab = "## Naming\n| **alpha** | x `references:` beta |";
+        let mut c = Corpus::default();
+        for (w, s) in names_in_vocabulary(vocab) {
+            c.see(&w, s, &w);
+        }
+        let found = edge_mirror(&base, &c, vocab).unwrap();
+        assert_eq!(found.len(), 1, "the un-mirrored edge must fire");
+        assert_eq!(found[0].word, "alpha");
+        assert!(found[0].detail.contains("beta"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// RED RUN for the reverse leg: a needs entry naming a REGISTERED word
+    /// with no references edge fires; one naming an unregistered library
+    /// bidama does not.
+    #[test]
+    fn a_needs_of_a_registered_name_without_a_reference_is_reported() {
+        let base =
+            std::env::temp_dir().join(format!("edge-mirror-rev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("bidama-alpha")).unwrap();
+        std::fs::create_dir_all(base.join("bidama-delta")).unwrap();
+        std::fs::create_dir_all(base.join("bidama-retsu")).unwrap();
+        std::fs::write(
+            base.join("bidama-alpha/Bluefile"),
+            "package(\"bidama-alpha\", \"0.1.0\")\nneeds(\"delta\")\nneeds(\"retsu\")\n",
+        )
+        .unwrap();
+        let vocab = "## Naming\n| **alpha** | x `references:` — none |\n\
+                     | **delta** | a registered name |\n";
+        let mut c = Corpus::default();
+        for (w, s) in names_in_vocabulary(vocab) {
+            c.see(&w, s, &w);
+        }
+        let found = edge_mirror(&base, &c, vocab).unwrap();
+        assert_eq!(
+            found.len(),
+            1,
+            "delta (registered, needed, unreferenced) fires; retsu (unregistered \
+             library) must not — got {found:?}"
+        );
+        assert_eq!(found[0].word, "alpha");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// GREEN half: mirrored edges and non-package rows report nothing.
+    #[test]
+    fn mirrored_edges_and_non_bidama_rows_report_nothing() {
+        let base =
+            std::env::temp_dir().join(format!("edge-mirror-green-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("bidama-alpha")).unwrap();
+        std::fs::create_dir_all(base.join("bidama-beta")).unwrap();
+        // A nested level Bluefile counts too.
+        std::fs::create_dir_all(base.join("bidama-alpha/bidamas/alpha/store")).unwrap();
+        std::fs::write(
+            base.join("bidama-alpha/Bluefile"),
+            "package(\"bidama-alpha\", \"0.1.0\")\nneeds(\"beta\")\n",
+        )
+        .unwrap();
+        let vocab = "## Naming\n| **alpha** | x `references:` beta |\n\
+                     | **concept** | not a package |";
+        let mut c = Corpus::default();
+        for (w, s) in names_in_vocabulary(vocab) {
+            c.see(&w, s, &w);
+        }
+        assert!(edge_mirror(&base, &c, vocab).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// RED RUN for orphans: a registry row no family holds is one; a family
+    /// member is not.
+    #[test]
+    fn a_registered_name_no_family_holds_is_an_orphan() {
+        let c = corpus(&[
+            ("orfa", Surface::Registry),
+            ("handan", Surface::Registry),
+            ("handan", Surface::FamilyMember),
+        ]);
+        assert_eq!(orphan_words(&c), vec!["orfa".to_string()]);
     }
 
     /// The flag wins over the environment; an empty value is unset.

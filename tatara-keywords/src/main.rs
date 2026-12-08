@@ -37,7 +37,7 @@ USAGE:
                   tree claims a keyword the ledger reserves elsewhere
 
     names  --root DIR [--docs DIR] [--vocabulary FILE] [--families FILE]
-           [--max-phantom-repos N]
+           [--max-phantom-repos N] [--max-edge-mirror N] [--max-orphan-words N]
                   the SECOND namespace: pleme-io primitive names, gathered
                   from repo directories under --root and from a naming
                   registry: design-doc filenames, vocabulary-table rows and
@@ -63,6 +63,14 @@ USAGE:
                   may legitimately name repos it proposes to create. Below the
                   cap the tool says so and asks for it to be lowered, because
                   a ratchet that never tightens is a cap nobody keeps.
+      --max-edge-mirror N
+                  cap the ontology mirror rule (a `references:` edge with no
+                  Bluefile `needs` edge, or the reverse for registered names).
+                  The registry predates the law, so the count is debt made
+                  visible; freeze it and lower it as edges are reconciled.
+      --max-orphan-words N
+                  cap the orphan rule (a `## Naming` row no family's Members
+                  cell holds). Same ratchet shape, same reason.
 
                   REPORTS, never gates, the two that need a judgement call —
                   which design docs lack a naming row, and which named things
@@ -321,6 +329,93 @@ fn run_names(args: &[String]) -> Result<ExitCode, String> {
                 spellings.join(", ")
             );
             bad += 1;
+        }
+    }
+
+    // GATING 4 — the ontology mirror: `references:` edges vs Bluefile needs.
+    //
+    // Ratcheted, because the registry predates the law: today's mismatches are
+    // ontology debt made visible, not commits to refuse. The count is exact
+    // and decidable, so a cap only falls.
+    if let Some(src) = names::read_table(registry.vocabulary.as_deref()) {
+        let mirror = names::edge_mirror(&root, &corpus, &src)
+            .map_err(|e| format!("edge-mirror over {}: {e}", root.display()))?;
+        for m in &mirror {
+            eprintln!(
+                "tatara-keywords names: `{}` {} — the build graph and the \
+                 meaning graph disagree",
+                m.word, m.detail
+            );
+        }
+        let cap = flag_value(args, "--max-edge-mirror")?
+            .map(|v| {
+                v.parse::<usize>()
+                    .map_err(|e| format!("--max-edge-mirror: {e}"))
+            })
+            .transpose()?;
+        match cap {
+            Some(n) if mirror.len() > n => {
+                eprintln!(
+                    "tatara-keywords names: {} edge-mirror mismatch(es), over the \
+                     stated cap of {n}",
+                    mirror.len()
+                );
+                bad += 1;
+            }
+            Some(n) if mirror.len() < n => eprintln!(
+                "tatara-keywords names: {} edge-mirror mismatch(es), under the stated \
+                 cap of {n} — lower --max-edge-mirror to {} to hold the ground",
+                mirror.len(),
+                mirror.len()
+            ),
+            None if !mirror.is_empty() => eprintln!(
+                "tatara-keywords names: {} edge-mirror mismatch(es), cap UNSTATED so \
+                 not gating — pass --max-edge-mirror {} to freeze the count",
+                mirror.len(),
+                mirror.len()
+            ),
+            _ => {}
+        }
+    }
+
+    // GATING 5 — orphan words: registered names no family holds. Same
+    // ratchet shape and the same reason: the registry predates the families.
+    let orphans = names::orphan_words(&corpus);
+    if !orphans.is_empty() {
+        let verbose = args.iter().any(|a| a == "--verbose");
+        eprintln!(
+            "tatara-keywords names: {} orphan word(s) — registered but held by no \
+             family's Members: {}",
+            orphans.len(),
+            elide(&orphans, verbose)
+        );
+        let cap = flag_value(args, "--max-orphan-words")?
+            .map(|v| {
+                v.parse::<usize>()
+                    .map_err(|e| format!("--max-orphan-words: {e}"))
+            })
+            .transpose()?;
+        match cap {
+            Some(n) if orphans.len() > n => {
+                eprintln!(
+                    "tatara-keywords names: {} orphan word(s), over the stated cap \
+                     of {n}",
+                    orphans.len()
+                );
+                bad += 1;
+            }
+            Some(n) if orphans.len() < n => eprintln!(
+                "tatara-keywords names: {} orphan word(s), under the stated cap of \
+                 {n} — lower --max-orphan-words to {} to hold the ground",
+                orphans.len(),
+                orphans.len()
+            ),
+            None => eprintln!(
+                "tatara-keywords names: orphan cap UNSTATED so not gating — pass \
+                 --max-orphan-words {} to freeze the count",
+                orphans.len()
+            ),
+            _ => {}
         }
     }
 

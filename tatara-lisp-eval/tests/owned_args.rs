@@ -32,12 +32,12 @@
 //! succeed. The shared-vs-unique numbers printed below are therefore a real
 //! before/after, measured in one binary against one build.
 //!
-//! Single `#[test]` on purpose: a process-wide allocation counter cannot be
+//! The counter is per thread: a process-wide one cannot be
 //! read correctly from tests running in parallel.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use tatara_lisp_eval::ffi::Arity;
@@ -46,28 +46,31 @@ use tatara_lisp_eval::{install_map, install_primitives, Interpreter, MapKey, Spa
 
 // ── Counting allocator ─────────────────────────────────────────────────
 
-static BYTES: AtomicUsize = AtomicUsize::new(0);
-static COUNT: AtomicUsize = AtomicUsize::new(0);
-static ARMED: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static BYTES: Cell<usize> = const { Cell::new(0) };
+    static COUNT: Cell<usize> = const { Cell::new(0) };
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn charge(bytes: usize) {
+    if ARMED.try_with(Cell::get).unwrap_or(false) {
+        let _ = BYTES.try_with(|b| b.set(b.get() + bytes));
+        let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+    }
+}
 
 struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ARMED.load(Relaxed) == 1 {
-            BYTES.fetch_add(l.size(), Relaxed);
-            COUNT.fetch_add(1, Relaxed);
-        }
+        charge(l.size());
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        if ARMED.load(Relaxed) == 1 {
-            BYTES.fetch_add(new.saturating_sub(l.size()), Relaxed);
-            COUNT.fetch_add(1, Relaxed);
-        }
+        charge(new.saturating_sub(l.size()));
         unsafe { System.realloc(p, l, new) }
     }
 }
@@ -77,12 +80,12 @@ static ALLOC: Counting = Counting;
 
 /// Bytes and allocation count charged while `f` runs.
 fn measure<R>(f: impl FnOnce() -> R) -> (usize, usize, R) {
-    BYTES.store(0, Relaxed);
-    COUNT.store(0, Relaxed);
-    ARMED.store(1, Relaxed);
+    BYTES.with(|b| b.set(0));
+    COUNT.with(|c| c.set(0));
+    ARMED.with(|a| a.set(true));
     let r = f();
-    ARMED.store(0, Relaxed);
-    (BYTES.load(Relaxed), COUNT.load(Relaxed), r)
+    ARMED.with(|a| a.set(false));
+    (BYTES.with(Cell::get), COUNT.with(Cell::get), r)
 }
 
 // ── Fixtures ───────────────────────────────────────────────────────────

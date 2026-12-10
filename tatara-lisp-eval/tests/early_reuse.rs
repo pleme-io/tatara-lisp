@@ -11,29 +11,33 @@
 //! read correctly from tests running in parallel.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::cell::Cell;
 
 use tatara_lisp_eval::{install_full_stdlib_with, read_spanned, Interpreter, Value};
 
-static BYTES: AtomicUsize = AtomicUsize::new(0);
-static ARMED: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static BYTES: Cell<usize> = const { Cell::new(0) };
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn charge(bytes: usize) {
+    if ARMED.try_with(Cell::get).unwrap_or(false) {
+        let _ = BYTES.try_with(|b| b.set(b.get() + bytes));
+    }
+}
 
 struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ARMED.load(Relaxed) == 1 {
-            BYTES.fetch_add(l.size(), Relaxed);
-        }
+        charge(l.size());
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        if ARMED.load(Relaxed) == 1 {
-            BYTES.fetch_add(new.saturating_sub(l.size()), Relaxed);
-        }
+        charge(new.saturating_sub(l.size()));
         unsafe { System.realloc(p, l, new) }
     }
 }
@@ -65,11 +69,11 @@ fn bytes_per_step(early: bool) -> usize {
     let mut i = interpreter(early);
     run(&mut i, SETUP);
     let forms = read_spanned("(define out (foldl step base xs))").expect("reads");
-    BYTES.store(0, Relaxed);
-    ARMED.store(1, Relaxed);
+    BYTES.with(|b| b.set(0));
+    ARMED.with(|a| a.set(true));
     i.eval_program(&forms, &mut ()).expect("the fold runs");
-    ARMED.store(0, Relaxed);
-    BYTES.load(Relaxed) / STEPS
+    ARMED.with(|a| a.set(false));
+    BYTES.with(Cell::get) / STEPS
 }
 
 #[test]

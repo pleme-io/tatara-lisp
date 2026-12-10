@@ -41,7 +41,21 @@ impl FnRef {
     /// assert!(FnRef::Table(1).resolve(&chunk).is_none());
     /// ```
     #[must_use]
-    pub fn resolve(self, chunk: &Chunk) -> Option<&Arc<CompiledFn>> {
+    pub fn resolve(self, chunk: &Chunk) -> Option<&CompiledFn> {
+        self.shared(chunk).map(|f| &**f)
+    }
+
+    /// The function this names in `chunk`, as the chunk holds it: one body
+    /// a caller shares with `Arc::clone` instead of copying it.
+    ///
+    /// ```
+    /// use tatara_lisp_eval::vm::{compile_program, FnRef};
+    /// let chunk = compile_program(&tatara_lisp_eval::read_spanned("(lambda (x) x)").unwrap()).unwrap();
+    /// let body = FnRef::Table(0).shared(&chunk).unwrap();
+    /// assert!(std::sync::Arc::ptr_eq(body, &chunk.fn_table[0]));
+    /// ```
+    #[must_use]
+    pub fn shared(self, chunk: &Chunk) -> Option<&Arc<CompiledFn>> {
         match self {
             Self::Top => Some(&chunk.top),
             Self::Table(i) => chunk.fn_table.get(i),

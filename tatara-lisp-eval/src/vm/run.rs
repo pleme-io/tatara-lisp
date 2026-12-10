@@ -110,6 +110,7 @@ pub enum VmError {
     Arity {
         expected: usize,
         got: usize,
+        rest: bool,
         at: Span,
     },
     #[error("eval error: {0}")]
@@ -1217,17 +1218,11 @@ impl Vm {
         let body = cc.body.clone();
         let required = body.params.len();
         let has_rest = body.rest.is_some();
-        if !has_rest && arity != required {
+        if (has_rest && arity < required) || (!has_rest && arity != required) {
             return Err(VmError::Arity {
                 expected: required,
                 got: arity,
-                at: span,
-            });
-        }
-        if has_rest && arity < required {
-            return Err(VmError::Arity {
-                expected: required,
-                got: arity,
+                rest: has_rest,
                 at: span,
             });
         }
@@ -1414,9 +1409,18 @@ impl VmError {
                 value_kind: kind,
                 at,
             },
-            Self::Arity { expected, got, at } => EvalError::ArityMismatch {
+            Self::Arity {
+                expected,
+                got,
+                rest,
+                at,
+            } => EvalError::ArityMismatch {
                 fn_name: Arc::from("<closure>"),
-                expected: crate::ffi::Arity::Exact(expected),
+                expected: if rest {
+                    crate::ffi::Arity::AtLeast(expected)
+                } else {
+                    crate::ffi::Arity::Exact(expected)
+                },
                 got,
                 at,
             },

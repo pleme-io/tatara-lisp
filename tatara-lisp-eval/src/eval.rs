@@ -1109,17 +1109,8 @@ impl<H: 'static> Interpreter<H> {
         // The interpreter's budget, not the VM's own default: one program has
         // one budget whichever executor runs it (see `set_budget`).
         let mut vm = crate::vm::Vm::with_budget(self.budget());
-        vm.run(&chunk, self, host).map_err(|e| match e {
-            crate::vm::VmError::Eval(inner) => inner,
-            budget @ crate::vm::VmError::BudgetExhausted { .. } => {
-                budget.budget_as_eval().expect("a budget refusal")
-            }
-            other => EvalError::native_fn(
-                Arc::<str>::from("vm"),
-                format!("{other}"),
-                Span::synthetic(),
-            ),
-        })
+        vm.run(&chunk, self, host)
+            .map_err(crate::vm::VmError::into_eval)
     }
 
     // ── Typed registration helpers ──────────────────────────────────

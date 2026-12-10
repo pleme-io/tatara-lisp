@@ -509,13 +509,10 @@ impl<H: 'static> Decoder<'_, H> {
         if let Some(body) = self.funcs.get(&func) {
             return Ok(Arc::clone(body));
         }
-        let body = Arc::new(
-            func.resolve(self.chunk)
-                .ok_or_else(|| {
-                    ParkError::Malformed(format!("this chunk has no function {func:?}"))
-                })?
-                .clone(),
-        );
+        let body =
+            Arc::clone(func.resolve(self.chunk).ok_or_else(|| {
+                ParkError::Malformed(format!("this chunk has no function {func:?}"))
+            })?);
         self.funcs.insert(func, Arc::clone(&body));
         Ok(body)
     }

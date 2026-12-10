@@ -41,7 +41,7 @@ impl FnRef {
     /// assert!(FnRef::Table(1).resolve(&chunk).is_none());
     /// ```
     #[must_use]
-    pub fn resolve(self, chunk: &Chunk) -> Option<&CompiledFn> {
+    pub fn resolve(self, chunk: &Chunk) -> Option<&Arc<CompiledFn>> {
         match self {
             Self::Top => Some(&chunk.top),
             Self::Table(i) => chunk.fn_table.get(i),
@@ -240,9 +240,9 @@ impl NamePool {
 #[derive(Debug, Default, Clone)]
 pub struct Chunk {
     /// Top-level function. Its body is the program; it has no params.
-    pub top: CompiledFn,
+    pub top: Arc<CompiledFn>,
     /// Lambdas referenced by `MakeClosure(idx)`.
-    pub fn_table: Vec<CompiledFn>,
+    pub fn_table: Vec<Arc<CompiledFn>>,
     /// Constant pool — strings, lists, sub-Sexps, etc.
     pub consts: ConstPool,
     /// Name pool — global symbol names + local-scope param names.

@@ -604,7 +604,7 @@ impl Vm {
         self.stack.clear();
         self.frames.clear();
         // Allocate the top-level frame.
-        let top_func = Arc::new(chunk.top.clone());
+        let top_func = Arc::clone(&chunk.top);
         let top_locals = top_func.locals;
         let top_frame = Frame {
             func: top_func.clone(),
@@ -653,7 +653,7 @@ impl Vm {
         if !self.started {
             self.stack.clear();
             self.frames.clear();
-            let top_func = Arc::new(chunk.top.clone());
+            let top_func = Arc::clone(&chunk.top);
             let top_locals = top_func.locals;
             self.frames.push(Frame {
                 func: top_func,
@@ -816,7 +816,7 @@ impl Vm {
                 }
 
                 Op::MakeClosure(fn_idx) => {
-                    let body = self.frames[frame_idx].chunk.fn_table[fn_idx].clone();
+                    let body = Arc::clone(&self.frames[frame_idx].chunk.fn_table[fn_idx]);
                     // Build the captures array for the new closure.
                     // For each capture descriptor: pull the cell
                     // from the appropriate slot in the CURRENT frame.
@@ -858,7 +858,7 @@ impl Vm {
                         closure_captures.push(cell);
                     }
                     let compiled = CompiledClosure {
-                        body: Arc::new(body),
+                        body,
                         captures: closure_captures,
                         chunk: Arc::clone(&self.frames[frame_idx].chunk),
                         globals: interp.globals().clone(),
@@ -1535,7 +1535,9 @@ impl CompiledClosure {
             for op in &f.ops {
                 match op {
                     Op::EvalSexp(_) => return true,
-                    Op::MakeClosure(i) => pending.extend(self.chunk.fn_table.get(*i)),
+                    Op::MakeClosure(i) => {
+                        pending.extend(self.chunk.fn_table.get(*i).map(|f| &**f));
+                    }
                     _ => {}
                 }
             }

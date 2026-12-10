@@ -246,7 +246,7 @@ impl<'a> Compiler<'a> {
 
         // Snapshot the top-level fn into chunk.top.
         let top = self.fn_stack.pop().expect("top fn on stack");
-        self.chunk.top = CompiledFn {
+        self.chunk.top = Arc::new(CompiledFn {
             params: Vec::new(),
             rest: None,
             locals: top.locals_count,
@@ -256,7 +256,7 @@ impl<'a> Compiler<'a> {
             source_span: Span::synthetic(),
             source_body: Vec::new(),
             name: None,
-        };
+        });
         Ok(())
     }
 
@@ -1152,7 +1152,7 @@ impl<'a> Compiler<'a> {
             name,
         };
         let fn_idx = self.chunk.fn_table.len();
-        self.chunk.fn_table.push(compiled);
+        self.chunk.fn_table.push(Arc::new(compiled));
         self.emit_op(Op::MakeClosure(fn_idx), span);
         Ok(())
     }

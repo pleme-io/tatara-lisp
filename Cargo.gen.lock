@@ -2,7 +2,7 @@
   "schema_version": 2,
   "cargo_lock_sha256": "990ca2480f5a002aaefd72c623a8b453bef38270956fdc505500d85c34823341",
   "manifest_sha256": {
-    "Cargo.toml": "5d22762fe4f4772e393ac715656785ef038269756cc7e89a9056ca9324b30572",
+    "Cargo.toml": "ad58f22f95980812d801c498685ff2e406d1dac7a23404fe26a85d6994fbef48",
     "kumihan/Cargo.toml": "a46d2ca6ac9adc86f076e72dd80bc2888f1294a04e52b2a7a7bf2ddec2db9f19",
     "monosashi/Cargo.toml": "17210c59c9167d1955a0ed7c24d2cd1db251216812e56809de4dd3eea25f8602",
     "tatara-cilium/Cargo.toml": "1a556d537ee60e616b61251aad766b0198291fe84a534c2718fb77d75968c34a",

@@ -80,8 +80,12 @@ fn resolved_answers_which_binary_actually_ran() {
 fn an_absolute_program_is_already_unambiguous() {
     // No PATH lookup to do; the record should carry it verbatim rather than
     // re-resolving and risking a different answer.
-    let resolved = eval_str_field(r#"(alist-get (exec-capture "/bin/echo" "x") "resolved" "")"#);
-    assert_eq!(resolved, "/bin/echo");
+    let echo = eval_str_field(r#"(alist-get (exec-capture "echo" "x") "resolved" "")"#);
+    assert!(echo.starts_with('/'), "{echo:?}");
+    let resolved = eval_str_field(&format!(
+        r#"(alist-get (exec-capture "{echo}" "x") "resolved" "")"#
+    ));
+    assert_eq!(resolved, echo);
 }
 
 #[test]

@@ -726,6 +726,8 @@ pub struct Registry {
     /// The naming-family table: one row per family, with `Members` and
     /// `Room to grow` columns.
     pub families: Option<PathBuf>,
+    /// The factory-primitive registry: one `(defprimitives …)` form.
+    pub primitives: Option<PathBuf>,
 }
 
 /// One configurable location: its flag, its environment variable, what it
@@ -749,6 +751,12 @@ const VOCABULARY: Location = Location {
     holds: "a vocabulary table with a `## Naming` section",
     rules: "registry rows and the one-word-two-rows rule are off",
 };
+const PRIMITIVES: Location = Location {
+    flag: "--primitives",
+    env: "TATARA_KEYWORDS_PRIMITIVES",
+    holds: "a `(defprimitives …)` factory-primitive registry",
+    rules: "the factory-primitive rules are off",
+};
 const FAMILIES: Location = Location {
     flag: "--families",
     env: "TATARA_KEYWORDS_FAMILIES",
@@ -759,7 +767,8 @@ const FAMILIES: Location = Location {
 impl Registry {
     /// The command-line flags that configure the registry, in the order
     /// [`Registry::resolve`] reads them.
-    pub const FLAGS: [&'static str; 3] = [DOCS.flag, VOCABULARY.flag, FAMILIES.flag];
+    pub const FLAGS: [&'static str; 4] =
+        [DOCS.flag, VOCABULARY.flag, FAMILIES.flag, PRIMITIVES.flag];
 
     /// Resolve every location from a flag lookup and an environment lookup.
     ///
@@ -780,6 +789,7 @@ impl Registry {
             docs: pick(&DOCS),
             vocabulary: pick(&VOCABULARY),
             families: pick(&FAMILIES),
+            primitives: pick(&PRIMITIVES),
         }
     }
 
@@ -790,6 +800,7 @@ impl Registry {
             (&DOCS, &self.docs, true),
             (&VOCABULARY, &self.vocabulary, false),
             (&FAMILIES, &self.families, false),
+            (&PRIMITIVES, &self.primitives, false),
         ]
         .into_iter()
         .filter_map(|(l, path, is_dir)| match path {
@@ -1417,6 +1428,7 @@ Some prose between the tables.
                  |---|---|---|---|\n\
                  | **Craft** 匠 | making | `beta` | `kappa` (a reserve) |\n",
             );
+            w("tables/PRIMS.tlisp", "(defprimitives :measured-on \"2026-12-10\")\n");
             Self { base }
         }
 
@@ -1429,6 +1441,7 @@ Some prose between the tables.
                 docs: Some(self.base.join("docs")),
                 vocabulary: Some(self.base.join("tables/VOCAB.md")),
                 families: Some(self.base.join("tables/FAMILY.md")),
+                primitives: Some(self.base.join("tables/PRIMS.tlisp")),
             }
         }
     }
@@ -1452,11 +1465,12 @@ Some prose between the tables.
     #[test]
     fn an_unset_registry_turns_its_rules_off_and_says_how_to_set_it() {
         let notices = Registry::default().notices();
-        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert_eq!(notices.len(), 4, "{notices:?}");
         for (line, flag, env) in [
             (&notices[0], "--docs", "TATARA_KEYWORDS_DOCS"),
             (&notices[1], "--vocabulary", "TATARA_KEYWORDS_VOCABULARY"),
             (&notices[2], "--families", "TATARA_KEYWORDS_FAMILIES"),
+            (&notices[3], "--primitives", "TATARA_KEYWORDS_PRIMITIVES"),
         ] {
             assert!(line.starts_with("no "), "{line}");
             assert!(line.contains(flag) && line.contains(env), "{line}");
@@ -1522,9 +1536,10 @@ Some prose between the tables.
             docs: Some(f.base.join("tables/VOCAB.md")),
             vocabulary: Some(f.base.join("tables")),
             families: Some(f.base.join("tables/NOPE.md")),
+            primitives: Some(f.base.join("tables/NOPE.tlisp")),
         };
         let n = r.notices();
-        assert_eq!(n.len(), 3, "{n:?}");
+        assert_eq!(n.len(), 4, "{n:?}");
         assert!(n[0].starts_with("--docs ") && n[0].contains("does not exist"));
         assert!(n[1].starts_with("--vocabulary ") && n[1].contains("does not exist"));
         assert!(n[2].starts_with("--families ") && n[2].contains("does not exist"));
@@ -1672,6 +1687,9 @@ Some prose between the tables.
         assert_eq!(r.vocabulary, Some(PathBuf::from("/env/vocab")));
         assert_eq!(r.families, None);
         assert_eq!(Registry::resolve(|_| None, |_| None), Registry::default());
-        assert_eq!(Registry::FLAGS, ["--docs", "--vocabulary", "--families"]);
+        assert_eq!(
+            Registry::FLAGS,
+            ["--docs", "--vocabulary", "--families", "--primitives"]
+        );
     }
 }

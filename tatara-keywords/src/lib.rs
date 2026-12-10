@@ -33,6 +33,7 @@
 //! `tatara-keywords census --emit-ledger` before quoting it.
 
 pub mod names;
+pub mod primitives;
 
 use std::collections::BTreeMap;
 use std::fmt;

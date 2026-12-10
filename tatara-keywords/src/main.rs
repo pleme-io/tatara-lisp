@@ -53,6 +53,14 @@ USAGE:
                          a `## Naming` section
       --families FILE    TATARA_KEYWORDS_FAMILIES: a naming-family table with
                          Members and Room to grow columns
+      --primitives FILE  TATARA_KEYWORDS_PRIMITIVES: a `(defprimitives …)`
+                         factory-primitive registry. GATES at zero: a name or
+                         meaning claimed by two entries; a layer or status
+                         outside its closed set; a watched token (a rule id in
+                         a doc, a subject in code) no entry covers; a registry
+                         table that disagrees with the registry. Watched files
+                         are relative to --root; an absent one is UNEVALUATED,
+                         and a run that reads none refuses (exit 2)
 
                   GATES on the three rules a machine can decide with no false
                   positives: a word both claimed and advertised in a family's
@@ -417,6 +425,44 @@ fn run_names(args: &[String]) -> Result<ExitCode, String> {
             ),
             _ => {}
         }
+    }
+
+    if let Some(path) = registry.primitives.as_deref().filter(|p| p.is_file()) {
+        let src = std::fs::read_to_string(path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let prims = tatara_keywords::primitives::Primitives::from_lisp(&src)
+            .map_err(|e| format!("parsing {}: {e}", path.display()))?;
+        let report = prims
+            .check(&root)
+            .map_err(|e| format!("primitives over {}: {e}", root.display()))?;
+        if report.read.is_empty() && !(prims.watches.is_empty() && prims.tables.is_empty()) {
+            return Err(format!(
+                "--primitives: none of the {} watched file(s) exist under {}; refusing \
+                 to report a factory vocabulary clean from a scan that read nothing",
+                prims.watches.len() + prims.tables.len(),
+                root.display()
+            ));
+        }
+        for f in &report.findings {
+            eprintln!("tatara-keywords names: {f}");
+            bad += 1;
+        }
+        if !report.unevaluated.is_empty() {
+            eprintln!(
+                "tatara-keywords names: factory primitives UNEVALUATED in {} absent \
+                 file(s): {}",
+                report.unevaluated.len(),
+                report.unevaluated.join(" ")
+            );
+        }
+        eprintln!(
+            "tatara-keywords names: {} factory primitive(s) measured {}, {} watched \
+             file(s) read — {} finding(s)",
+            prims.primitives.len(),
+            prims.measured_on,
+            report.read.len(),
+            report.findings.len()
+        );
     }
 
     // GATING 3 — a doc cites `pleme-io/<name>` and no such repo exists.

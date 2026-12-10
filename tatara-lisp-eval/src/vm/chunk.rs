@@ -211,10 +211,8 @@ impl ConstPool {
 #[derive(Debug, Default, Clone)]
 pub struct NamePool {
     pub names: Vec<Arc<str>>,
-    /// Index of a name in `names` if previously interned. We use a
-    /// linear search because typical Lisp programs have <100 globals;
-    /// upgrading to HashMap is trivial when needed.
-    map: Vec<(Arc<str>, usize)>,
+    /// Index of a name in `names` if previously interned.
+    map: std::collections::HashMap<Arc<str>, usize>,
 }
 
 impl NamePool {
@@ -224,14 +222,12 @@ impl NamePool {
 
     pub fn intern(&mut self, name: impl Into<Arc<str>>) -> usize {
         let name = name.into();
-        for (existing, idx) in &self.map {
-            if &**existing == &*name {
-                return *idx;
-            }
+        if let Some(idx) = self.map.get(&name) {
+            return *idx;
         }
         let idx = self.names.len();
         self.names.push(name.clone());
-        self.map.push((name, idx));
+        self.map.insert(name, idx);
         idx
     }
 
@@ -358,5 +354,17 @@ mod tests {
         let b = p.intern("foo");
         assert_eq!(a, b);
         assert_eq!(p.names.len(), 1);
+    }
+
+    #[test]
+    fn interning_many_distinct_names_is_linear() {
+        let mut p = NamePool::new();
+        let start = std::time::Instant::now();
+        for i in 0..100_000 {
+            assert_eq!(p.intern(format!("name{i}")), i);
+        }
+        assert_eq!(p.intern("name7"), 7);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 }

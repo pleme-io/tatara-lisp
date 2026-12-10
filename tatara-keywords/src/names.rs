@@ -285,8 +285,9 @@ pub fn phantoms(c: &Corpus) -> Vec<String> {
 ///
 /// The row body carries `` `references:` a, b, c `` terminated by a period, an
 /// em-dash or the row's end. Tokens are single words; multi-word tails and
-/// empty tokens are dropped. A row without a `references:` marker simply does
-/// not appear — absence of edges is the ORPHAN rule's question, not this one's.
+/// empty tokens are dropped. A row without a `references:` marker, or with the
+/// marker and no tokens, does not appear: an empty list reserves nothing.
+/// [`marked_rows`] is the set that carries the marker at all.
 #[must_use]
 pub fn references_by_row(src: &str) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -294,7 +295,7 @@ pub fn references_by_row(src: &str) -> BTreeMap<String, Vec<String>> {
         let Some(rest) = line.trim_start().strip_prefix("| **") else {
             continue;
         };
-        let Some((word, body)) = rest.split_once("**") else {
+        let Some((word, _)) = rest.split_once("**") else {
             continue;
         };
         let word = word.split('(').next().unwrap_or(word).trim();
@@ -322,6 +323,22 @@ pub fn references_by_row(src: &str) -> BTreeMap<String, Vec<String>> {
         }
     }
     out
+}
+
+/// Every bolded vocabulary row that carries a `references:` marker, folded,
+/// including a marker with no tokens (`references:` — none). Such a row
+/// declares zero edges, so the reverse leg of [`edge_mirror`] still reads its
+/// Bluefile needs.
+#[must_use]
+pub fn marked_rows(src: &str) -> BTreeSet<String> {
+    src.lines()
+        .filter(|l| l.contains("`references:`"))
+        .filter_map(|l| l.trim_start().strip_prefix("| **"))
+        .filter_map(|rest| rest.split_once("**").map(|(w, _)| w))
+        .map(|w| w.split('(').next().unwrap_or(w).trim())
+        .filter(|w| !w.is_empty() && !w.contains(' '))
+        .map(fold)
+        .collect()
 }
 
 /// Every dependency name a bidama repo's `Bluefile`s declare, folded.
@@ -400,7 +417,11 @@ pub fn edge_mirror(
     vocabulary_src: &str,
 ) -> std::io::Result<Vec<EdgeMirror>> {
     let mut out = Vec::new();
-    for (word, refs) in references_by_row(vocabulary_src) {
+    let mut rows = references_by_row(vocabulary_src);
+    for word in marked_rows(vocabulary_src) {
+        rows.entry(word).or_default();
+    }
+    for (word, refs) in rows {
         if !root.join(format!("bidama-{word}")).is_dir() {
             continue;
         }

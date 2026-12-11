@@ -62,3 +62,33 @@ fn an_operator_on_the_stack_floor_runs_in_place() {
     let called = allocations_running("(+ 1 2.5)");
     assert!(in_place < called, "in place {in_place}, called {called}");
 }
+
+fn allocations_compiling(src: &str) -> (usize, tatara_lisp_eval::vm::Chunk) {
+    let forms = read_spanned(src).expect("reads");
+    let before = ALLOCATIONS.with(Cell::get);
+    let chunk = tatara_lisp_eval::vm::compile_program(&forms).expect("compiles");
+    (ALLOCATIONS.with(Cell::get) - before, chunk)
+}
+
+#[test]
+fn a_named_definition_compiles_with_no_more_allocation_than_its_lambda() {
+    let body: String = (0..200)
+        .map(|i| format!("(if (> x {i}) (list x {i} \"s{i}\") (+ x {i}))"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (named, named_chunk) = allocations_compiling(&format!("(define (f x) {body})"));
+    let (lambda, lambda_chunk) = allocations_compiling(&format!("(define f (lambda (x) {body}))"));
+    assert!(
+        named <= lambda + 1,
+        "(define (f x) ...) allocated {named} times, (define f (lambda (x) ...)) {lambda}, and only its name more"
+    );
+    assert_eq!(named_chunk.fn_table.len(), lambda_chunk.fn_table.len());
+    for (a, b) in named_chunk.fn_table.iter().zip(&lambda_chunk.fn_table) {
+        assert_eq!(a.params, b.params);
+        assert_eq!(a.ops, b.ops);
+        assert_eq!(a.locals, b.locals);
+        let tree =
+            |body: &[tatara_lisp::Spanned]| body.iter().map(|f| f.to_sexp()).collect::<Vec<_>>();
+        assert_eq!(tree(&a.source_body), tree(&b.source_body));
+    }
+}

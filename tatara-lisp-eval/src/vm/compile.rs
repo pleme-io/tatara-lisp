@@ -967,18 +967,14 @@ impl<'a> Compiler<'a> {
                 let name = head[0].as_symbol().ok_or_else(|| {
                     CompileError::bad(items[1].span, "define: first form-elem must be a symbol")
                 })?;
-                let mut lambda_form: Vec<Spanned> = Vec::with_capacity(items.len());
-                lambda_form.push(Spanned::new(
-                    span,
-                    SpannedForm::Atom(Atom::Symbol("lambda".into())),
-                ));
-                lambda_form.push(Spanned::new(
-                    items[1].span,
-                    SpannedForm::List(head[1..].to_vec()),
-                ));
-                lambda_form.extend_from_slice(&items[2..]);
                 let slot = (!self.defines_globally()).then(|| self.bind_body_local(name));
-                self.compile_lambda_named(&lambda_form, span, Some(Arc::<str>::from(name)))?;
+                self.compile_lambda_parts(
+                    &head[1..],
+                    items[1].span,
+                    &items[2..],
+                    span,
+                    Some(Arc::<str>::from(name)),
+                )?;
                 match slot {
                     Some(slot) => self.emit_op(Op::StoreLocal(slot), span),
                     None => {
@@ -1070,9 +1066,9 @@ impl<'a> Compiler<'a> {
                 "(lambda (params) body...): expected param list + body",
             ));
         }
-        let param_list: Vec<Spanned> = match &items[1].form {
-            SpannedForm::Nil => Vec::new(),
-            SpannedForm::List(xs) => xs.clone(),
+        let param_list: &[Spanned] = match &items[1].form {
+            SpannedForm::Nil => &[],
+            SpannedForm::List(xs) => xs,
             _ => {
                 return Err(CompileError::bad(
                     items[1].span,
@@ -1080,6 +1076,20 @@ impl<'a> Compiler<'a> {
                 ));
             }
         };
+        self.compile_lambda_parts(param_list, items[1].span, &items[2..], span, name)
+    }
+
+    /// Compile a lambda from its parameter list and body, borrowed where they
+    /// stand: `(lambda params body...)` and `(define (name params...) body...)`
+    /// both reach here, and neither copies its body to build the other's shape.
+    fn compile_lambda_parts(
+        &mut self,
+        param_list: &[Spanned],
+        params_span: Span,
+        body_forms: &[Spanned],
+        span: Span,
+        name: Option<Arc<str>>,
+    ) -> Result<(), CompileError> {
         let mut params: Vec<Arc<str>> = Vec::new();
         let mut rest: Option<Arc<str>> = None;
         let mut i = 0;
@@ -1091,13 +1101,11 @@ impl<'a> Compiler<'a> {
                 let name = param_list
                     .get(i + 1)
                     .and_then(Spanned::as_symbol)
-                    .ok_or_else(|| {
-                        CompileError::bad(items[1].span, "lambda: &rest needs a name")
-                    })?;
+                    .ok_or_else(|| CompileError::bad(params_span, "lambda: &rest needs a name"))?;
                 rest = Some(Arc::<str>::from(name));
                 if i + 2 != param_list.len() {
                     return Err(CompileError::bad(
-                        items[1].span,
+                        params_span,
                         "lambda: &rest must be the last param",
                     ));
                 }
@@ -1123,8 +1131,6 @@ impl<'a> Compiler<'a> {
         }
         self.fn_stack.push(sub);
 
-        // Compile body forms.
-        let body_forms = &items[2..];
         self.reserve_body_defines(body_forms);
         let last = body_forms.len() - 1;
         for (i, form) in body_forms.iter().enumerate() {

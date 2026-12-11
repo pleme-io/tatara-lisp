@@ -675,6 +675,7 @@ pub fn cited_repos(src: &str) -> Vec<String> {
         {
             continue;
         }
+        at += name.len();
         out.push(name);
     }
     out.sort();
@@ -1238,6 +1239,17 @@ Real reference: [`x`](https://github.com/pleme-io/openclaw-artifact-registry)
         assert!(
             linked_repos(src).is_empty(),
             "a plan naming a future repo is not a dead link"
+        );
+    }
+
+    #[test]
+    fn a_repo_named_like_the_org_does_not_cite_its_path_segments() {
+        let src = "[`kotae`](https://github.com/pleme-io/pleme-io/blob/main/docs/kotae.md), \
+                   pleme-io/pleme-io/tree/main/docs and pleme-io/pleme-io/raw/main/x.md";
+        assert_eq!(
+            cited_repos(src),
+            vec!["pleme-io".to_string()],
+            "the repo is the segment after the org; blob, tree and raw are path segments"
         );
     }
 

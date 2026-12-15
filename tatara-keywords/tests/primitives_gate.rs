@@ -37,10 +37,10 @@ const CLEAN: &str = r#"
 (defprimitives
   :measured-on "2026-12-10"
   :primitives (
-    (:name "GS-1" :meaning "one-ir" :gloss "one IR per domain" :layer "gate" :status "designed")
-    (:name "GS-2" :meaning "byte-identity" :gloss "equal IR gives equal bytes" :layer "gate" :status "designed")
+    (:name "GS-1" :meaning "one-ir" :gloss "one IR per domain" :department "gate" :status "designed")
+    (:name "GS-2" :meaning "byte-identity" :gloss "equal IR gives equal bytes" :department "gate" :status "designed")
     (:name "factory.regen.decided" :meaning "regen-decision" :gloss "the dispatch decision per row"
-     :layer "event" :status "shipped" :aliases ("regen decided")))
+     :department "event" :status "shipped" :aliases ("regen decided")))
   :watches (
     (:path "docs/STANDARD.md" :prefix "GS-" :tail "digits")
     (:path "code/loop.b" :prefix "factory." :tail "subject" :ignore ("factory.nix")))
@@ -90,13 +90,24 @@ fn one_meaning_claimed_by_two_entries_is_refused() {
 }
 
 #[test]
-fn a_layer_or_status_outside_the_closed_set_is_refused() {
+fn a_department_or_status_outside_the_closed_set_is_refused() {
     let src = CLEAN
-        .replace(":layer \"event\"", ":layer \"bus\"")
+        .replace(":department \"event\"", ":department \"bus\"")
         .replace(":status \"designed\")\n    (:name \"GS-2\"", ":status \"planned\")\n    (:name \"GS-2\"");
     let f = parse(&src).check_registry();
-    assert!(f.iter().any(|x| matches!(x, Finding::BadField { field: "layer", .. })), "{f:?}");
+    assert!(f.iter().any(|x| matches!(x, Finding::BadField { field: "department", .. })), "{f:?}");
     assert!(f.iter().any(|x| matches!(x, Finding::BadField { field: "status", .. })), "{f:?}");
+}
+
+#[test]
+fn the_legacy_layer_key_still_parses_as_the_department() {
+    let src = CLEAN.replace(":department \"event\"", ":layer \"event\"");
+    let p = parse(&src);
+    assert_eq!(p.primitives[2].department, "event");
+    assert!(p.check_registry().is_empty(), "{:?}", p.check_registry());
+    let bad = CLEAN.replace(":department \"event\"", ":layer \"bus\"");
+    let f = parse(&bad).check_registry();
+    assert!(f.iter().any(|x| matches!(x, Finding::BadField { field: "department", .. })), "{f:?}");
 }
 
 #[test]

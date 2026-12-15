@@ -9,7 +9,7 @@
 //!
 //! 1. **one name, one entry** — a name or alias claimed by two entries;
 //! 2. **one meaning, one entry** — two entries with the same `:meaning` key;
-//! 3. **closed fields** — a `:layer` or `:status` outside its closed set, or an
+//! 3. **closed fields** — a `:department` or `:status` outside its closed set, or an
 //!    empty `:gloss`;
 //! 4. **nothing unregistered** — every token a watched surface carries (a rule
 //!    id in a design doc, a message subject in code) is covered by an entry,
@@ -33,8 +33,8 @@ pub fn key(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
-/// The closed set of layers a factory primitive lives at.
-pub const LAYERS: [&str; 8] = [
+/// The closed set of departments a factory primitive belongs to.
+pub const DEPARTMENTS: [&str; 8] = [
     "spec",
     "generation",
     "gate",
@@ -60,8 +60,9 @@ pub struct Primitive {
     pub meaning: String,
     /// One line that teaches the job.
     pub gloss: String,
-    /// One of [`LAYERS`].
-    pub layer: String,
+    /// One of [`DEPARTMENTS`].
+    #[serde(alias = "layer")]
+    pub department: String,
     /// The naming family, or `plain` for an English term of a closed set.
     #[serde(default)]
     pub family: String,
@@ -235,7 +236,7 @@ impl Primitives {
         }
         for p in &self.primitives {
             let closed: [(&'static str, &str, &[&str]); 2] =
-                [("layer", &p.layer, &LAYERS), ("status", &p.status, &STATUSES)];
+                [("department", &p.department, &DEPARTMENTS), ("status", &p.status, &STATUSES)];
             for (field, value, legal) in closed {
                 if !legal.contains(&value) {
                     out.push(Finding::BadField {

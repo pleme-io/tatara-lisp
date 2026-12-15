@@ -55,7 +55,7 @@ USAGE:
                          Members and Room to grow columns
       --primitives FILE  TATARA_KEYWORDS_PRIMITIVES: a `(defprimitives …)`
                          factory-primitive registry. GATES at zero: a name or
-                         meaning claimed by two entries; a layer or status
+                         meaning claimed by two entries; a department or status
                          outside its closed set; a watched token (a rule id in
                          a doc, a subject in code) no entry covers; a registry
                          table that disagrees with the registry. Watched files

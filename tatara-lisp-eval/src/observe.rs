@@ -57,7 +57,31 @@ pub trait CallObserver: Send + Sync {
     /// `Some(value)` makes `value` the call's result without running the body
     /// (a memo table answering), and `leave` then sees [`Exit::Supplied`].
     fn enter(&self, call: &Call<'_>, args: &[Value]) -> Option<Value>;
+    /// [`Self::enter`] with a way back into the running program, for an
+    /// observer whose answer itself calls program values: a native backend
+    /// whose code calls a host word reaches it through `reentry`, so every
+    /// binding the host made to that word (a counting shim, a provider, a
+    /// refusal) applies to the call. `Some(Err(e))` makes the call raise `e`,
+    /// as the body would have, and `leave` then sees [`Exit::Raised`]. The
+    /// default ignores `reentry`.
+    fn enter_reentrant(
+        &self,
+        call: &Call<'_>,
+        args: &[Value],
+        reentry: &mut dyn Reentry,
+    ) -> Option<Result<Value, EvalError>> {
+        let _ = reentry;
+        self.enter(call, args).map(Ok)
+    }
     fn leave(&self, call: &Call<'_>, exit: Exit<'_>);
+}
+
+/// The running program, as an observer's answer reaches it: `lookup` reads
+/// a name in the entered function's scope, which ends at the globals, and
+/// `apply` calls a value exactly as the evaluator would.
+pub trait Reentry {
+    fn lookup(&self, name: &str) -> Option<Value>;
+    fn apply(&mut self, callee: &Value, args: Vec<Value>, at: Span) -> Result<Value, EvalError>;
 }
 
 /// One activation an error unwound through.

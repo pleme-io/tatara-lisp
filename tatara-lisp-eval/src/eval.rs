@@ -2007,9 +2007,15 @@ fn call_closure_body<H: 'static>(
             at: current_span,
         };
         if let Some(observer) = &registry.observer {
-            if let Some(v) = observer.enter(&call, &current_args) {
-                observer.leave(&call, crate::observe::Exit::Supplied(&v));
-                break Ok(v);
+            let mut reentry =
+                crate::ffi::Reentrant::new(registry, expander, host, &current.captured_env);
+            match observer.enter_reentrant(&call, &current_args, &mut reentry) {
+                Some(Ok(v)) => {
+                    observer.leave(&call, crate::observe::Exit::Supplied(&v));
+                    break Ok(v);
+                }
+                Some(Err(e)) => break leave(registry, &call, Err(e)),
+                None => {}
             }
         }
         let args = std::mem::take(&mut current_args);

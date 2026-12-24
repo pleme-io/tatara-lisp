@@ -190,6 +190,37 @@ pub struct Caller<'a, H> {
     vm: std::cell::Cell<Option<Box<crate::vm::Vm>>>,
 }
 
+pub(crate) struct Reentrant<'a, H> {
+    caller: Caller<'a, H>,
+    host: &'a mut H,
+    env: &'a crate::env::Env,
+}
+
+impl<'a, H: 'static> Reentrant<'a, H> {
+    pub(crate) fn new(
+        registry: &'a FnRegistry<H>,
+        expander: &'a tatara_lisp::SpannedExpander,
+        host: &'a mut H,
+        env: &'a crate::env::Env,
+    ) -> Self {
+        Self {
+            caller: Caller::new(registry, expander),
+            host,
+            env,
+        }
+    }
+}
+
+impl<H: 'static> crate::observe::Reentry for Reentrant<'_, H> {
+    fn lookup(&self, name: &str) -> Option<Value> {
+        self.env.lookup(name)
+    }
+
+    fn apply(&mut self, callee: &Value, args: Vec<Value>, at: Span) -> Result<Value> {
+        self.caller.apply_value(callee, args, self.host, at)
+    }
+}
+
 impl<'a, H: 'static> Caller<'a, H> {
     pub(crate) fn new(
         registry: &'a FnRegistry<H>,

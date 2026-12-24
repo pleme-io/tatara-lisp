@@ -226,3 +226,99 @@ fn an_observer_can_supply_a_calls_value() {
     assert!(matches!(v, Value::Int(42)), "{v:?}");
     assert_eq!(*memo.ran.lock().unwrap(), 0);
 }
+
+struct Reroute {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CallObserver for Reroute {
+    fn enter(&self, _: &Call<'_>, _: &[Value]) -> Option<Value> {
+        None
+    }
+
+    fn enter_reentrant(
+        &self,
+        call: &Call<'_>,
+        args: &[Value],
+        reentry: &mut dyn tatara_lisp_eval::observe::Reentry,
+    ) -> Option<Result<Value, EvalError>> {
+        match call.name.map(|n| &**n) {
+            Some("f") => {
+                let tick = reentry.lookup("tick")?;
+                let g = reentry.lookup("g")?;
+                let plus = reentry.lookup("+")?;
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some((|| {
+                    let ticked = reentry.apply(&tick, vec![], call.at)?;
+                    let doubled = reentry.apply(&g, args.to_vec(), call.at)?;
+                    reentry.apply(&plus, vec![ticked, doubled], call.at)
+                })())
+            }
+            Some("h") => {
+                let car = reentry.lookup("car")?;
+                Some(reentry.apply(&car, args.to_vec(), call.at))
+            }
+            _ => None,
+        }
+    }
+
+    fn leave(&self, _: &Call<'_>, _: Exit<'_>) {}
+}
+
+#[test]
+fn an_observer_answers_through_the_running_program_and_its_host_bindings() {
+    let mut interp = interpreter();
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&ticks);
+    interp.register_fn(
+        "tick",
+        tatara_lisp_eval::ffi::Arity::Exact(0),
+        move |_: &[Value], _: &mut (), _| {
+            let n = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            Ok(Value::Int(i64::try_from(n).unwrap_or(i64::MAX) * 1000))
+        },
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    interp.set_call_observer(Some(Arc::new(Reroute {
+        calls: Arc::clone(&calls),
+    })));
+    let out = run(
+        &mut interp,
+        "(define (g x) (* x 2)) (define (f x) (- 0 x)) (list (f 5) (f 7) (g 1))",
+    )
+    .expect("the program runs");
+    assert_eq!(out.to_string(), "(1010 2014 2)");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(ticks.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[test]
+fn an_error_the_observer_reaches_raises_from_the_call_and_can_be_caught() {
+    let mut interp = interpreter();
+    interp.set_call_observer(Some(Arc::new(Reroute {
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    })));
+    let raised = run(&mut interp, "(define (h x) 1) (h 5)");
+    assert!(raised.is_err(), "{raised:?}");
+    let caught = run(
+        &mut interp,
+        "(define (h x) 1) (try (h 5) (catch (e) \"caught\"))",
+    );
+    assert!(
+        caught
+            .as_ref()
+            .is_ok_and(|v| v.to_string().contains("caught")),
+        "{caught:?}"
+    );
+}
+
+#[test]
+fn an_observer_that_only_enters_is_unchanged_by_reentry() {
+    let mut interp = interpreter();
+    let log = Arc::new(Log::default());
+    interp.set_call_observer(Some(log.clone()));
+    let out = run(&mut interp, "(define (g x) (* x 2)) (g 4)").expect("runs");
+    assert_eq!(out.to_string(), "8");
+    assert_eq!(log.events().first().map(String::as_str), Some("+g(4)"));
+}

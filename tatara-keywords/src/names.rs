@@ -308,10 +308,7 @@ pub fn references_by_row(src: &str) -> BTreeMap<String, Vec<String>> {
         let tail = &line[at + "`references:`".len()..];
         // The list ends at the first sentence period, em-dash or row edge —
         // whatever follows is prose about the edges, not more edges.
-        let list = tail
-            .split(['.', '—', '|'])
-            .next()
-            .unwrap_or_default();
+        let list = tail.split(['.', '—', '|']).next().unwrap_or_default();
         let refs: Vec<String> = list
             .split(',')
             .map(str::trim)
@@ -1461,7 +1458,10 @@ Some prose between the tables.
                  |---|---|---|---|\n\
                  | **Craft** 匠 | making | `beta` | `kappa` (a reserve) |\n",
             );
-            w("tables/PRIMS.tlisp", "(defprimitives :measured-on \"2026-12-10\")\n");
+            w(
+                "tables/PRIMS.tlisp",
+                "(defprimitives :measured-on \"2026-12-10\")\n",
+            );
             Self { base }
         }
 
@@ -1598,7 +1598,11 @@ Some prose between the tables.
         assert_eq!(
             m.get("holofote").map(|v| v.as_slice()),
             Some(
-                &["kotae".to_string(), "handan".to_string(), "shikumi".to_string()][..]
+                &[
+                    "kotae".to_string(),
+                    "handan".to_string(),
+                    "shikumi".to_string()
+                ][..]
             )
         );
         assert_eq!(
@@ -1613,8 +1617,7 @@ Some prose between the tables.
     /// violation, and the remediation names both fixes.
     #[test]
     fn a_reference_without_a_needs_is_reported() {
-        let base =
-            std::env::temp_dir().join(format!("edge-mirror-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("edge-mirror-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("bidama-alpha")).unwrap();
         std::fs::create_dir_all(base.join("bidama-beta")).unwrap();
@@ -1636,8 +1639,7 @@ Some prose between the tables.
     /// bidama does not.
     #[test]
     fn a_needs_of_a_registered_name_without_a_reference_is_reported() {
-        let base =
-            std::env::temp_dir().join(format!("edge-mirror-rev-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("edge-mirror-rev-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("bidama-alpha")).unwrap();
         std::fs::create_dir_all(base.join("bidama-delta")).unwrap();
@@ -1667,8 +1669,7 @@ Some prose between the tables.
     /// GREEN half: mirrored edges and non-package rows report nothing.
     #[test]
     fn mirrored_edges_and_non_bidama_rows_report_nothing() {
-        let base =
-            std::env::temp_dir().join(format!("edge-mirror-green-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("edge-mirror-green-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("bidama-alpha")).unwrap();
         std::fs::create_dir_all(base.join("bidama-beta")).unwrap();

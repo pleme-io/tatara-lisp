@@ -82,6 +82,15 @@ pub trait CallObserver: Send + Sync {
 pub trait Reentry {
     fn lookup(&self, name: &str) -> Option<Value>;
     fn apply(&mut self, callee: &Value, args: Vec<Value>, at: Span) -> Result<Value, EvalError>;
+    /// What `(catch (e) ...)` around the failed call binds for `error`; the
+    /// error itself when no handler may observe it (`Halted`, `Fatal`).
+    fn catch(&mut self, error: EvalError) -> Result<Value, EvalError> {
+        if error.is_catchable() {
+            Ok(error.caught_value())
+        } else {
+            Err(error)
+        }
+    }
 }
 
 /// One activation an error unwound through.

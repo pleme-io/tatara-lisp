@@ -219,6 +219,14 @@ impl<H: 'static> crate::observe::Reentry for Reentrant<'_, H> {
     fn apply(&mut self, callee: &Value, args: Vec<Value>, at: Span) -> Result<Value> {
         self.caller.apply_value(callee, args, self.host, at)
     }
+
+    fn catch(&mut self, error: crate::error::EvalError) -> Result<Value> {
+        if !error.is_catchable() {
+            return Err(error);
+        }
+        self.caller.registry.unwind.clear();
+        Ok(error.caught_value())
+    }
 }
 
 impl<'a, H: 'static> Caller<'a, H> {

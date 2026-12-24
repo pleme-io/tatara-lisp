@@ -25,7 +25,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tatara_lisp::DeriveTataraDomain;
 
-
 /// The comparison key of a name, alias or meaning: trimmed and lowercased,
 /// punctuation kept, because a subject's dots are its structure.
 #[must_use]
@@ -129,9 +128,17 @@ pub enum Finding {
     /// One folded name claimed by more than one entry.
     NameTwice { name: String, entries: Vec<String> },
     /// One folded meaning claimed by more than one entry.
-    MeaningTwice { meaning: String, entries: Vec<String> },
+    MeaningTwice {
+        meaning: String,
+        entries: Vec<String>,
+    },
     /// A closed field outside its set, or an empty required field.
-    BadField { entry: String, field: &'static str, value: String, legal: String },
+    BadField {
+        entry: String,
+        field: &'static str,
+        value: String,
+        legal: String,
+    },
     /// A watched token no entry covers.
     Unregistered { token: String, path: String },
     /// A table row with no registry entry.
@@ -194,10 +201,12 @@ impl Primitives {
     pub fn from_lisp(src: &str) -> Result<Self, tatara_lisp::LispError> {
         use tatara_lisp::domain::TataraDomain;
         let forms = tatara_lisp::read(src)?;
-        let first = forms.first().ok_or_else(|| tatara_lisp::LispError::Compile {
-            form: "defprimitives".into(),
-            message: "empty registry".into(),
-        })?;
+        let first = forms
+            .first()
+            .ok_or_else(|| tatara_lisp::LispError::Compile {
+                form: "defprimitives".into(),
+                message: "empty registry".into(),
+            })?;
         Self::compile_from_sexp(first)
     }
 
@@ -227,7 +236,10 @@ impl Primitives {
         }
         let mut meanings: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for p in &self.primitives {
-            meanings.entry(key(&p.meaning)).or_default().push(p.name.clone());
+            meanings
+                .entry(key(&p.meaning))
+                .or_default()
+                .push(p.name.clone());
         }
         for (meaning, entries) in meanings {
             if entries.len() > 1 {
@@ -235,8 +247,10 @@ impl Primitives {
             }
         }
         for p in &self.primitives {
-            let closed: [(&'static str, &str, &[&str]); 2] =
-                [("department", &p.department, &DEPARTMENTS), ("status", &p.status, &STATUSES)];
+            let closed: [(&'static str, &str, &[&str]); 2] = [
+                ("department", &p.department, &DEPARTMENTS),
+                ("status", &p.status, &STATUSES),
+            ];
             for (field, value, legal) in closed {
                 if !legal.contains(&value) {
                     out.push(Finding::BadField {
@@ -247,8 +261,11 @@ impl Primitives {
                     });
                 }
             }
-            let required: [(&'static str, &str); 3] =
-                [("name", &p.name), ("meaning", &p.meaning), ("gloss", &p.gloss)];
+            let required: [(&'static str, &str); 3] = [
+                ("name", &p.name),
+                ("meaning", &p.meaning),
+                ("gloss", &p.gloss),
+            ];
             for (field, value) in required {
                 if value.trim().is_empty() {
                     out.push(Finding::BadField {
@@ -335,10 +352,16 @@ impl Primitives {
             let listed: BTreeSet<String> = table_names(&text, &t.heading).into_iter().collect();
             let held: BTreeSet<String> = self.primitives.iter().map(|p| p.name.clone()).collect();
             for name in listed.difference(&held) {
-                r.findings.push(Finding::TableExtra { name: name.clone(), path: t.path.clone() });
+                r.findings.push(Finding::TableExtra {
+                    name: name.clone(),
+                    path: t.path.clone(),
+                });
             }
             for name in held.difference(&listed) {
-                r.findings.push(Finding::TableMissing { name: name.clone(), path: t.path.clone() });
+                r.findings.push(Finding::TableMissing {
+                    name: name.clone(),
+                    path: t.path.clone(),
+                });
             }
         }
         Ok(r)
@@ -394,7 +417,9 @@ pub fn table_names(text: &str, heading: &str) -> Vec<String> {
     let mut inside = false;
     for line in text.lines() {
         if let Some(h) = line.strip_prefix("## ") {
-            let bare = h.trim().trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
+            let bare = h
+                .trim()
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
             inside = bare == heading.trim();
             continue;
         }

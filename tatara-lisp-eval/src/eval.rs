@@ -2788,7 +2788,7 @@ fn sf_try<H: 'static>(
                 // Convert any other runtime error into a Value::Error
                 // so catch can still observe it. Tag :runtime
                 // distinguishes from user-thrown errors.
-                let value = rust_err_to_value_error(&other);
+                let value = other.caught_value();
                 registry.unwind.clear();
                 return run_catch_handler(
                     binding_name,
@@ -3117,19 +3117,6 @@ fn macroexpand_one<H: 'static>(
         }
     }
     Ok(form.clone())
-}
-
-/// Convert a Rust-side `EvalError` into a `Value::Error` so a `(catch)`
-/// handler can observe runtime errors uniformly with user-thrown ones.
-fn rust_err_to_value_error(err: &EvalError) -> Value {
-    use crate::value::ErrorObj;
-    let tag: Arc<str> = Arc::from(err.tag());
-    let message: Arc<str> = Arc::from(err.short_message());
-    Value::Error(Arc::new(ErrorObj {
-        tag,
-        message,
-        data: Vec::new(),
-    }))
 }
 
 #[cfg(test)]

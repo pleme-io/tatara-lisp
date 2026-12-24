@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use tatara_keywords::primitives::{tokens, table_names, Finding, Primitives};
+use tatara_keywords::primitives::{table_names, tokens, Finding, Primitives};
 
 fn root(tag: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!(
@@ -74,7 +74,8 @@ fn one_name_claimed_by_two_entries_is_refused() {
     let src = CLEAN.replace(":aliases (\"regen decided\")", ":aliases (\"GS-1\")");
     let f = parse(&src).check_registry();
     assert!(
-        f.iter().any(|x| matches!(x, Finding::NameTwice { name, .. } if name == "gs-1")),
+        f.iter()
+            .any(|x| matches!(x, Finding::NameTwice { name, .. } if name == "gs-1")),
         "{f:?}"
     );
 }
@@ -84,7 +85,8 @@ fn one_meaning_claimed_by_two_entries_is_refused() {
     let src = CLEAN.replace(":meaning \"byte-identity\"", ":meaning \"one-ir\"");
     let f = parse(&src).check_registry();
     assert!(
-        f.iter().any(|x| matches!(x, Finding::MeaningTwice { meaning, .. } if meaning == "one-ir")),
+        f.iter()
+            .any(|x| matches!(x, Finding::MeaningTwice { meaning, .. } if meaning == "one-ir")),
         "{f:?}"
     );
 }
@@ -93,10 +95,31 @@ fn one_meaning_claimed_by_two_entries_is_refused() {
 fn a_department_or_status_outside_the_closed_set_is_refused() {
     let src = CLEAN
         .replace(":department \"event\"", ":department \"bus\"")
-        .replace(":status \"designed\")\n    (:name \"GS-2\"", ":status \"planned\")\n    (:name \"GS-2\"");
+        .replace(
+            ":status \"designed\")\n    (:name \"GS-2\"",
+            ":status \"planned\")\n    (:name \"GS-2\"",
+        );
     let f = parse(&src).check_registry();
-    assert!(f.iter().any(|x| matches!(x, Finding::BadField { field: "department", .. })), "{f:?}");
-    assert!(f.iter().any(|x| matches!(x, Finding::BadField { field: "status", .. })), "{f:?}");
+    assert!(
+        f.iter().any(|x| matches!(
+            x,
+            Finding::BadField {
+                field: "department",
+                ..
+            }
+        )),
+        "{f:?}"
+    );
+    assert!(
+        f.iter().any(|x| matches!(
+            x,
+            Finding::BadField {
+                field: "status",
+                ..
+            }
+        )),
+        "{f:?}"
+    );
 }
 
 #[test]
@@ -107,7 +130,16 @@ fn the_legacy_layer_key_still_parses_as_the_department() {
     assert!(p.check_registry().is_empty(), "{:?}", p.check_registry());
     let bad = CLEAN.replace(":department \"event\"", ":layer \"bus\"");
     let f = parse(&bad).check_registry();
-    assert!(f.iter().any(|x| matches!(x, Finding::BadField { field: "department", .. })), "{f:?}");
+    assert!(
+        f.iter().any(|x| matches!(
+            x,
+            Finding::BadField {
+                field: "department",
+                ..
+            }
+        )),
+        "{f:?}"
+    );
 }
 
 #[test]
@@ -173,7 +205,11 @@ fn tokens_respect_the_boundary_the_tail_and_wildcards() {
         vec!["GS-1".to_string(), "GS-13".to_string()]
     );
     assert_eq!(
-        tokens("\"factory.>\" \"factory.gate.\" lib/factory.nix", "factory.", "subject"),
+        tokens(
+            "\"factory.>\" \"factory.gate.\" lib/factory.nix",
+            "factory.",
+            "subject"
+        ),
         vec!["factory.gate".to_string()]
     );
 }

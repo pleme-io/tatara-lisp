@@ -966,7 +966,7 @@ impl Vm {
                     return Err(VmError::Eval(eval_err));
                 }
                 Err(VmError::Eval(eval_err)) => {
-                    let err_value = vm_err_to_value(&eval_err);
+                    let err_value = eval_err.caught_value();
                     if !self.unwind_to_handler(err_value) {
                         return Err(VmError::Eval(eval_err));
                     }
@@ -1356,23 +1356,6 @@ impl Default for Vm {
     }
 }
 
-/// Convert an `EvalError` into a `Value::Error` so a try/catch
-/// handler can observe Rust-side errors uniformly with user-thrown
-/// ones. User-thrown errors (carried in `EvalError::User`) preserve
-/// their original `Value` for transparency.
-fn vm_err_to_value(err: &crate::error::EvalError) -> Value {
-    use crate::error::EvalError::*;
-    if let User { value, .. } = err {
-        return value.clone();
-    }
-    let tag: Arc<str> = Arc::from(err.tag());
-    Value::Error(Arc::new(crate::value::ErrorObj {
-        tag,
-        message: Arc::from(err.short_message()),
-        data: Vec::new(),
-    }))
-}
-
 /// Convert a non-EvalError VM error (Underflow, BadLocal, Unbound,
 /// NotCallable, Arity) into a `Value::Error` for handler routing.
 impl VmError {
@@ -1473,7 +1456,7 @@ fn vm_runtime_err_to_value(err: &VmError) -> Value {
             "park-contract",
             format!("a {kind} that cannot park returned the park sentinel"),
         ),
-        VmError::Eval(inner) => return vm_err_to_value(inner),
+        VmError::Eval(inner) => return inner.caught_value(),
     };
     Value::Error(Arc::new(crate::value::ErrorObj {
         tag: Arc::from(tag),

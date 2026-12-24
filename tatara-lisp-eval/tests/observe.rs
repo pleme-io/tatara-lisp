@@ -322,3 +322,83 @@ fn an_observer_that_only_enters_is_unchanged_by_reentry() {
     assert_eq!(out.to_string(), "8");
     assert_eq!(log.events().first().map(String::as_str), Some("+g(4)"));
 }
+
+struct Catcher;
+
+impl CallObserver for Catcher {
+    fn enter(&self, _: &Call<'_>, _: &[Value]) -> Option<Value> {
+        None
+    }
+
+    fn enter_reentrant(
+        &self,
+        call: &Call<'_>,
+        args: &[Value],
+        reentry: &mut dyn tatara_lisp_eval::observe::Reentry,
+    ) -> Option<Result<Value, EvalError>> {
+        if call.name.map(|n| &**n) != Some("guarded") {
+            return None;
+        }
+        let callee = reentry.lookup("boom")?;
+        Some(match reentry.apply(&callee, args.to_vec(), call.at) {
+            Ok(v) => Ok(v),
+            Err(e) => reentry.catch(e),
+        })
+    }
+
+    fn leave(&self, _: &Call<'_>, _: Exit<'_>) {}
+}
+
+#[test]
+fn a_catch_through_reentry_binds_what_the_walkers_catch_binds() {
+    let defs = "(define (boom x) (if (= x 0) (/ 1 x) (throw (* x 10)))) (define (guarded x) 0)";
+    let mut walker = interpreter();
+    let walked = run(
+        &mut walker,
+        &format!("{defs} (list (try (boom 0) (catch (e) e)) (try (boom 7) (catch (e) e)))"),
+    )
+    .expect("the walker runs");
+    let mut interp = interpreter();
+    interp.set_call_observer(Some(Arc::new(Catcher)));
+    let caught = run(
+        &mut interp,
+        &format!("{defs} (list (guarded 0) (guarded 7))"),
+    )
+    .expect("the observed program runs");
+    assert_eq!(caught.to_string(), walked.to_string());
+    assert!(walked.to_string().contains("70"), "{walked}");
+}
+
+struct Nothing;
+
+impl tatara_lisp_eval::observe::Reentry for Nothing {
+    fn lookup(&self, _: &str) -> Option<Value> {
+        None
+    }
+
+    fn apply(
+        &mut self,
+        _: &Value,
+        _: Vec<Value>,
+        _: tatara_lisp::Span,
+    ) -> Result<Value, EvalError> {
+        Ok(Value::Nil)
+    }
+}
+
+#[test]
+fn a_halt_is_not_caught_through_reentry() {
+    let mut r = Nothing;
+    assert!(matches!(
+        tatara_lisp_eval::observe::Reentry::catch(&mut r, EvalError::Halted),
+        Err(EvalError::Halted)
+    ));
+    let caught = tatara_lisp_eval::observe::Reentry::catch(
+        &mut r,
+        EvalError::DivisionByZero {
+            at: tatara_lisp::Span::synthetic(),
+        },
+    )
+    .expect("a division by zero is caught");
+    assert!(caught.to_string().contains("division"), "{caught}");
+}

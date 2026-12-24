@@ -249,6 +249,21 @@ impl EvalError {
         !matches!(self, Self::Halted | Self::Fatal { .. })
     }
 
+    /// The value a `(catch (e) ...)` handler binds for this error, on either
+    /// executor: a user raise binds what it raised, every other error an
+    /// error value carrying its [`Self::tag`] and short message.
+    #[must_use]
+    pub fn caught_value(&self) -> crate::value::Value {
+        if let Self::User { value, .. } = self {
+            return value.clone();
+        }
+        crate::value::Value::Error(Arc::new(crate::value::ErrorObj {
+            tag: Arc::from(self.tag()),
+            message: Arc::from(self.short_message()),
+            data: Vec::new(),
+        }))
+    }
+
     /// The Lisp-visible tag this error surfaces as when a `(catch ...)`
     /// handler observes it.
     ///

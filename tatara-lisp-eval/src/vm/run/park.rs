@@ -212,19 +212,14 @@ pub enum ParkError {
         /// The fingerprint of the chunk given.
         chunk: Fingerprint,
     },
-    /// A host handle the receiving embedder has nothing for.
-    #[error("there is no host handle `{name}` here")]
-    UnknownHandle {
-        /// The name the parked state holds.
-        name: String,
-    },
     /// A native function the receiving interpreter does not register.
     #[error("native function `{name}` is not registered in this interpreter")]
     UnknownNative {
         /// The function's name.
         name: String,
     },
-    /// Parked data no VM running this chunk could have produced.
+    /// Parked data no VM running this chunk could have produced, or a host
+    /// handle the receiving embedder has nothing for.
     #[error("malformed parked state: {0}")]
     Malformed(String),
 }
@@ -329,7 +324,7 @@ impl Vm {
     ///
     /// # Errors
     ///
-    /// Those of [`Vm::from_parked`], and [`ParkError::UnknownHandle`] for a
+    /// Those of [`Vm::from_parked`], and [`ParkError::Malformed`] for a
     /// name `find` answers `None` for.
     pub fn from_parked_naming<H: 'static>(
         parked: &Parked,
@@ -650,8 +645,9 @@ impl<H: 'static> Decoder<'_, H> {
                     arity: entry.arity,
                 }))
             }
-            ParkedValue::Handle(name) => (self.find)(name)
-                .ok_or_else(|| ParkError::UnknownHandle { name: name.clone() })?,
+            ParkedValue::Handle(name) => (self.find)(name).ok_or_else(|| {
+                ParkError::Malformed(format!("there is no host handle `{name}` here"))
+            })?,
             ParkedValue::Closure { func, captures } => {
                 let body = self.func(FnRef::Table(*func))?;
                 let captures = self.cells_of(captures, body.captures.len(), "a closure")?;

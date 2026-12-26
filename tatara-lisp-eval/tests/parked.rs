@@ -322,9 +322,7 @@ fn a_state_that_holds_a_host_handle_moves_when_the_embedder_names_it() {
 
     let mut there = node(true);
     let chunk = compile(&mut there, source);
-    let unknown = ParkError::UnknownHandle {
-        name: "byte".to_string(),
-    };
+    let unknown = ParkError::Malformed("there is no host handle `byte` here".to_string());
     assert_eq!(
         Vm::from_parked(&parked, &chunk, &there, Budget::default()).err(),
         Some(unknown)

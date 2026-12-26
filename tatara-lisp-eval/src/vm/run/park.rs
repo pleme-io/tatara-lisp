@@ -165,7 +165,18 @@ pub enum ParkedValue {
         /// Its capture cells, by number, in capture order.
         captures: Vec<usize>,
     },
+    /// A host handle, by the name the embedder gave it. Only
+    /// [`Vm::parked_naming`] writes one and only [`Vm::from_parked_naming`]
+    /// reads one: [`Vm::parked`] and [`Vm::from_parked`] refuse it.
+    Handle(String),
 }
+
+/// How an embedder names a host handle a state holds; `None` refuses it.
+pub type NameHandle<'a> = &'a dyn Fn(&(dyn std::any::Any + Send + Sync)) -> Option<String>;
+
+/// What an embedder puts where a state held the handle of this name; `None`
+/// refuses it.
+pub type FindHandle<'a> = &'a dyn Fn(&str) -> Option<Value>;
 
 /// Why a VM state could not be turned into a [`Parked`], or a [`Parked`] into
 /// a VM.
@@ -201,6 +212,12 @@ pub enum ParkError {
         /// The fingerprint of the chunk given.
         chunk: Fingerprint,
     },
+    /// A host handle the receiving embedder has nothing for.
+    #[error("there is no host handle `{name}` here")]
+    UnknownHandle {
+        /// The name the parked state holds.
+        name: String,
+    },
     /// A native function the receiving interpreter does not register.
     #[error("native function `{name}` is not registered in this interpreter")]
     UnknownNative {
@@ -229,11 +246,25 @@ impl Vm {
     /// or closure compiled into a chunk with another fingerprint. Each names
     /// where the state holds it.
     pub fn parked(&self, chunk: &Chunk) -> Result<Parked, ParkError> {
+        self.parked_naming(chunk, &|_| None)
+    }
+
+    /// [`Vm::parked`], with each host handle the state holds written as the
+    /// name `name` gives it ([`ParkedValue::Handle`]), so a state that holds
+    /// one is data too. What stands for the handle later is the choice of
+    /// whoever calls [`Vm::from_parked_naming`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Vm::parked`]; a handle `name` answers `None` for is refused
+    /// as there.
+    pub fn parked_naming(&self, chunk: &Chunk, name: NameHandle) -> Result<Parked, ParkError> {
         if !self.started || self.frames.is_empty() {
             return Err(ParkError::NoFrames);
         }
         let mut encoder = Encoder {
             chunk,
+            name,
             fingerprint: chunk.fingerprint(),
             verdicts: Vec::new(),
             numbered: HashMap::new(),
@@ -290,6 +321,23 @@ impl Vm {
         interp: &Interpreter<H>,
         budget: Budget,
     ) -> Result<Self, ParkError> {
+        Self::from_parked_naming(parked, chunk, interp, budget, &|_| None)
+    }
+
+    /// [`Vm::from_parked`], with `find` answering what stands for each host
+    /// handle the state names.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Vm::from_parked`], and [`ParkError::UnknownHandle`] for a
+    /// name `find` answers `None` for.
+    pub fn from_parked_naming<H: 'static>(
+        parked: &Parked,
+        chunk: &Arc<Chunk>,
+        interp: &Interpreter<H>,
+        budget: Budget,
+        find: FindHandle,
+    ) -> Result<Self, ParkError> {
         let found = chunk.fingerprint();
         if found != parked.chunk {
             return Err(ParkError::ChunkMismatch {
@@ -304,6 +352,7 @@ impl Vm {
         }
         let mut decoder = Decoder {
             chunk,
+            find,
             interp,
             globals: interp.globals_snapshot().clone(),
             cells: (0..parked.cells.len())
@@ -345,6 +394,7 @@ fn no_data_form(what: &'static str, at: &dyn Fn() -> String) -> ParkError {
 
 struct Encoder<'a> {
     chunk: &'a Chunk,
+    name: NameHandle<'a>,
     fingerprint: Fingerprint,
     verdicts: Vec<(*const Chunk, bool)>,
     numbered: HashMap<*const Mutex<Value>, usize>,
@@ -426,7 +476,10 @@ impl Encoder<'_> {
             Value::NativeFn(native) => ParkedValue::Native(native.name.to_string()),
             Value::Foreign(any) => match any.downcast_ref::<CompiledClosure>() {
                 Some(closure) => self.closure(closure, at)?,
-                None => return Err(no_data_form("a host handle", at)),
+                None => match (self.name)(any.as_ref()) {
+                    Some(name) => ParkedValue::Handle(name),
+                    None => return Err(no_data_form("a host handle", at)),
+                },
             },
             Value::Closure(_) => return Err(no_data_form("a tree-walker closure", at)),
             Value::Promise(_) => return Err(no_data_form("a promise", at)),
@@ -498,6 +551,7 @@ impl Encoder<'_> {
 
 struct Decoder<'a, H> {
     chunk: &'a Arc<Chunk>,
+    find: FindHandle<'a>,
     interp: &'a Interpreter<H>,
     globals: Env,
     cells: Vec<Arc<Mutex<Value>>>,
@@ -596,6 +650,8 @@ impl<H: 'static> Decoder<'_, H> {
                     arity: entry.arity,
                 }))
             }
+            ParkedValue::Handle(name) => (self.find)(name)
+                .ok_or_else(|| ParkError::UnknownHandle { name: name.clone() })?,
             ParkedValue::Closure { func, captures } => {
                 let body = self.func(FnRef::Table(*func))?;
                 let captures = self.cells_of(captures, body.captures.len(), "a closure")?;

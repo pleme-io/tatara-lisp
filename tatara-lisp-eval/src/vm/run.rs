@@ -96,7 +96,7 @@ impl<H: 'static> Reach<H> for Callback<'_, H> {
     }
 }
 
-pub use park::{ParkError, Parked, ParkedFrame, ParkedHandler, ParkedValue};
+pub use park::{FindHandle, NameHandle, ParkError, Parked, ParkedFrame, ParkedHandler, ParkedValue};
 
 #[derive(Debug, Error)]
 pub enum VmError {

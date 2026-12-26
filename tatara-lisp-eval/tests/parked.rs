@@ -297,3 +297,44 @@ fn a_frame_a_tail_call_reused_parks_with_its_new_function_s_locals() {
     }
     assert_eq!(resume_elsewhere(TAIL_RELAY, &parked, &[10]), "(16 0)");
 }
+
+#[test]
+fn a_state_that_holds_a_host_handle_moves_when_the_embedder_names_it() {
+    let source = "(let ((h (handle)) (f (lambda (x) (+ x 1)))) (list (f (next-mail)) h))";
+    let mut here = node(true);
+    let chunk = compile(&mut here, source);
+    let mut vm = Vm::new();
+    let progress = vm
+        .step(Arc::clone(&chunk), &mut here, &mut Mail::default())
+        .expect("step");
+    assert!(matches!(progress, Progress::Blocked), "got {progress:?}");
+    assert!(matches!(
+        vm.parked(&chunk),
+        Err(ParkError::NoDataForm {
+            what: "a host handle",
+            ..
+        })
+    ));
+    let parked = vm
+        .parked_naming(&chunk, &|any| any.is::<u8>().then(|| "byte".to_string()))
+        .expect("named");
+    let parked = over_the_wire(&parked);
+
+    let mut there = node(true);
+    let chunk = compile(&mut there, source);
+    let unknown = ParkError::UnknownHandle {
+        name: "byte".to_string(),
+    };
+    assert_eq!(
+        Vm::from_parked(&parked, &chunk, &there, Budget::default()).err(),
+        Some(unknown)
+    );
+    let mut vm = Vm::from_parked_naming(&parked, &chunk, &there, Budget::default(), &|name| {
+        (name == "byte").then(|| Value::Str(Arc::from("stands in")))
+    })
+    .expect("found");
+    assert_eq!(
+        finish(&mut vm, &chunk, &mut there, &mut mail(&[41])),
+        "(42 \"stands in\")"
+    );
+}

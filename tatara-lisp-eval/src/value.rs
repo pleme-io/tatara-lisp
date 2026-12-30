@@ -13,6 +13,7 @@ use tatara_lisp::{Sexp, Span, Spanned};
 
 use crate::env::Env;
 use crate::ffi::Arity;
+use crate::number::int_against_float;
 use crate::persist::{List, Map};
 
 /// An evaluated runtime value.
@@ -130,28 +131,22 @@ impl MapKey {
         }
     }
 
-    fn number(&self) -> f64 {
-        match self {
-            Self::Int(n) => *n as f64,
-            Self::Float(bits) => f64::from_bits(*bits),
-            _ => 0.0,
-        }
-    }
-
     fn numbers(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        let (x, y) = (self.number(), other.number());
-        x.is_nan()
-            .cmp(&y.is_nan())
-            .then_with(|| match (self, other) {
-                (Self::Int(m), Self::Int(n)) => m.cmp(n),
-                _ => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-            })
-            .then_with(|| matches!(self, Self::Float(_)).cmp(&matches!(other, Self::Float(_))))
-            .then_with(|| match (self, other) {
-                (Self::Float(p), Self::Float(q)) => p.cmp(q),
-                _ => Ordering::Equal,
-            })
+        match (self, other) {
+            (Self::Int(m), Self::Int(n)) => m.cmp(n),
+            (Self::Int(m), Self::Float(q)) => int_against_float(*m, f64::from_bits(*q))
+                .map_or(Ordering::Less, |o| o.then(Ordering::Less)),
+            (Self::Float(_), Self::Int(_)) => other.numbers(self).reverse(),
+            (Self::Float(p), Self::Float(q)) => {
+                let (x, y) = (f64::from_bits(*p), f64::from_bits(*q));
+                x.is_nan()
+                    .cmp(&y.is_nan())
+                    .then_with(|| x.partial_cmp(&y).unwrap_or(Ordering::Equal))
+                    .then_with(|| p.cmp(q))
+            }
+            _ => Ordering::Equal,
+        }
     }
 }
 

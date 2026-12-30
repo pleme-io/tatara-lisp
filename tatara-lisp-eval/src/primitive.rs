@@ -15,6 +15,7 @@ use tatara_lisp::{Sexp, Span};
 use crate::error::{EvalError, Result};
 use crate::eval::Interpreter;
 use crate::ffi::{owned_args, Arity};
+use crate::number::int_against_float;
 use crate::persist::List;
 use crate::value::Value;
 
@@ -947,7 +948,7 @@ fn gcd(a: i64, b: i64) -> i64 {
 }
 
 /// The ordering `compare` answers with, as a Rust `Ordering`: numbers by
-/// value (an int and a float compare as floats), strings, symbols and
+/// value (an int and a float exactly, never through a rounding), strings, symbols and
 /// keywords by their text. Anything else, or two values of different kinds,
 /// is a type error. Public so a sort orders by exactly the rules `compare`
 /// states (`hof::sort_keyed_values`).
@@ -957,12 +958,11 @@ pub fn compare_values(a: &Value, b: &Value, sp: Span) -> Result<std::cmp::Orderi
         (Value::Float(a), Value::Float(b)) => {
             Ok(a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         }
-        (Value::Int(a), Value::Float(b)) => Ok((*a as f64)
-            .partial_cmp(b)
-            .unwrap_or(std::cmp::Ordering::Equal)),
-        (Value::Float(a), Value::Int(b)) => Ok(a
-            .partial_cmp(&(*b as f64))
-            .unwrap_or(std::cmp::Ordering::Equal)),
+        (Value::Int(a), Value::Float(b)) => {
+            Ok(int_against_float(*a, *b).unwrap_or(std::cmp::Ordering::Equal))
+        }
+        (Value::Float(a), Value::Int(b)) => Ok(int_against_float(*b, *a)
+            .map_or(std::cmp::Ordering::Equal, std::cmp::Ordering::reverse)),
         (Value::Str(a), Value::Str(b)) => Ok(a.as_ref().cmp(b.as_ref())),
         (Value::Symbol(a), Value::Symbol(b)) => Ok(a.as_ref().cmp(b.as_ref())),
         (Value::Keyword(a), Value::Keyword(b)) => Ok(a.as_ref().cmp(b.as_ref())),
@@ -1022,6 +1022,15 @@ impl NumVal {
         match self {
             Self::I(n) => n as f64,
             Self::F(n) => n,
+        }
+    }
+
+    fn against(self, other: Self) -> Option<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::I(a), Self::I(b)) => Some(a.cmp(&b)),
+            (Self::F(a), Self::F(b)) => a.partial_cmp(&b),
+            (Self::I(a), Self::F(b)) => int_against_float(a, b),
+            (Self::F(a), Self::I(b)) => int_against_float(b, a).map(std::cmp::Ordering::reverse),
         }
     }
 }
@@ -1174,23 +1183,23 @@ pub(crate) fn prim_add<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Resu
 }
 
 pub(crate) fn prim_num_eq<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {
-    cmp_chain(args, sp, |a, b| a == b, |a, b| a == b)
+    cmp_chain(args, sp, std::cmp::Ordering::is_eq)
 }
 
 pub(crate) fn prim_lt<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {
-    cmp_chain(args, sp, |a, b| a < b, |a, b| a < b)
+    cmp_chain(args, sp, std::cmp::Ordering::is_lt)
 }
 
 pub(crate) fn prim_gt<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {
-    cmp_chain(args, sp, |a, b| a > b, |a, b| a > b)
+    cmp_chain(args, sp, std::cmp::Ordering::is_gt)
 }
 
 pub(crate) fn prim_le<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {
-    cmp_chain(args, sp, |a, b| a <= b, |a, b| a <= b)
+    cmp_chain(args, sp, std::cmp::Ordering::is_le)
 }
 
 pub(crate) fn prim_ge<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {
-    cmp_chain(args, sp, |a, b| a >= b, |a, b| a >= b)
+    cmp_chain(args, sp, std::cmp::Ordering::is_ge)
 }
 
 pub(crate) fn prim_modulo<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {
@@ -1252,15 +1261,11 @@ pub(crate) fn prim_error<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Re
 fn cmp_chain(
     args: &[Value],
     sp: Span,
-    cmp_i: impl Fn(i64, i64) -> bool,
-    cmp_f: impl Fn(f64, f64) -> bool,
+    holds: impl Fn(std::cmp::Ordering) -> bool,
 ) -> Result<Value> {
     for w in args.windows(2) {
-        let ok = match (as_number_either(&w[0], sp)?, as_number_either(&w[1], sp)?) {
-            (NumVal::I(a), NumVal::I(b)) => cmp_i(a, b),
-            (a, b) => cmp_f(a.to_float(), b.to_float()),
-        };
-        if !ok {
+        let (a, b) = (as_number_either(&w[0], sp)?, as_number_either(&w[1], sp)?);
+        if !a.against(b).is_some_and(&holds) {
             return Ok(Value::Bool(false));
         }
     }

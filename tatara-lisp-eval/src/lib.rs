@@ -29,6 +29,7 @@ pub mod interner;
 pub mod lisp_stdlib;
 pub mod map;
 pub mod module;
+pub mod number;
 pub mod observe;
 pub mod persist;
 pub mod primitive;

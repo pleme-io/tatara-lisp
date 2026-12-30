@@ -2,7 +2,10 @@
 //!
 //! `cargo run --release --example scope_cost` prints one line for each case
 //! and executor, the least time of nine runs. It uses only what older versions
-//! have too, so the same file measures a change before and after.
+//! have too, so the same file measures a change before and after. An argument
+//! picks the cases whose executor and name, as `vm fib 24`, contain it, so the
+//! peak memory of the process, printed last where the system tells it, is that
+//! of one case.
 
 use std::time::Instant;
 
@@ -54,12 +57,17 @@ const CASES: &[(&str, &str, &str)] = &[
 ];
 
 fn main() {
+    let wanted = std::env::args().nth(1).unwrap_or_default();
     let mut base: Interpreter<()> = Interpreter::new();
     install_full_stdlib_with(&mut base, &mut ());
     for (name, define, ask) in CASES {
         let define = read_spanned(define).expect("reads");
         let ask = read_spanned(ask).expect("reads");
         for vm in [false, true] {
+            let on = if vm { "vm" } else { "walker" };
+            if !format!("{on} {name}").contains(&wanted) {
+                continue;
+            }
             let best = (0..9)
                 .map(|_| {
                     let began = Instant::now();
@@ -77,8 +85,11 @@ fn main() {
                 })
                 .min()
                 .expect("nine runs");
-            let on = if vm { "vm" } else { "walker" };
             println!("{:>12.3} ms  {on:6}  {name}", best.as_secs_f64() * 1e3);
         }
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    if let Some(peak) = status.lines().find(|l| l.starts_with("VmHWM")) {
+        println!("{peak}");
     }
 }

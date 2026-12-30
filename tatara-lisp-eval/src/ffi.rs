@@ -273,10 +273,21 @@ impl<'a, H: 'static> Caller<'a, H> {
                     &mut vm,
                 );
                 self.vm.set(Some(vm));
-                return out;
+                return waited_for(out, call_span);
             }
         }
-        crate::eval::apply_external(callee, args, call_span, self.registry, self.expander, host)
+        let out = crate::eval::apply_external(
+            callee,
+            args,
+            call_span,
+            self.registry,
+            self.expander,
+            host,
+        );
+        if matches!(callee, Value::NativeFn(_)) {
+            return out;
+        }
+        waited_for(out, call_span)
     }
 
     /// Borrow the macro expander — primitives like `macroexpand-1`
@@ -288,12 +299,19 @@ impl<'a, H: 'static> Caller<'a, H> {
     /// Convenience: call a unary callable with one arg. Errors with a
     /// canonical message if the callee is not a procedure.
     pub fn call1(&self, f: &Value, x: Value, host: &mut H, span: Span) -> Result<Value> {
-        self.apply_value(f, vec![x], host, span)
+        waited_for(self.apply_value(f, vec![x], host, span), span)
     }
 
     /// Convenience: call a binary callable with two args.
     pub fn call2(&self, f: &Value, a: Value, b: Value, host: &mut H, span: Span) -> Result<Value> {
-        self.apply_value(f, vec![a, b], host, span)
+        waited_for(self.apply_value(f, vec![a, b], host, span), span)
+    }
+}
+
+fn waited_for(out: Result<Value>, at: Span) -> Result<Value> {
+    match out {
+        Ok(v) if crate::vm::Vm::is_park(&v) => Err(crate::eval::waits_in_callback(None, at)),
+        out => out,
     }
 }
 

@@ -37,6 +37,12 @@ const CASES: &[(&str, &str, &str)] = &[
         "(go-on 50000)",
     ),
     (
+        "20000 calls that map a lambda over a list as the last call",
+        "(define (f x) (define own (lambda (y) (+ y x))) (map (lambda (y) (own y)) (list 1 2))) \
+         (define (go-on n) (if (= n 0) 0 (begin (f n) (go-on (- n 1)))))",
+        "(go-on 20000)",
+    ),
+    (
         "20000 functions that live on",
         "(define (make k) (define own (lambda (y) (+ y k))) (lambda (y) (own y))) \
          (define (go-on n acc) (if (= n 0) (length acc) (go-on (- n 1) (cons (make n) acc))))",

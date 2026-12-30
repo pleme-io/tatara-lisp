@@ -23,7 +23,8 @@
 //! # Looking again
 //!
 //! A scope often ends while one of its closures is still in use: it is an
-//! argument of the last call, or the result. The proof fails then, rightly.
+//! argument of the last call, or the result. The proof fails then, rightly, and
+//! only what the scope alone owns is read to find that out.
 //! Such a scope goes on a list of this thread, and is looked at again when the
 //! call that made it ends, when the list has grown to twice what the last look
 //! left, and when its interpreter dies.
@@ -49,10 +50,14 @@ const DEPTH: usize = 64;
 /// Up to this many things are found by a scan, more by a hash map.
 const FEW: usize = 16;
 
-/// How many values one look may visit past the scope's own contents while a
-/// program runs. It bounds what a call can pay for a function that lives on
-/// and reaches much. A dead scope whose group is larger waits for the end of
-/// its interpreter.
+/// How many values the first look at an ended scope may visit past the scope's
+/// own contents. Each look that fails doubles it, so a function that lives on
+/// and reaches much costs a call little, and a larger dead group is freed after
+/// a few looks.
+const FIRST_STEPS: usize = 32;
+
+/// The most it grows to while a program runs. A dead scope whose group is
+/// larger waits for the end of its interpreter.
 const STEPS: usize = 256;
 
 /// The same for each scope an interpreter left, when it dies.
@@ -182,6 +187,9 @@ impl<'a> Walk<'a> {
         if walk.explained(0) {
             return true;
         }
+        if limit == 0 {
+            return false;
+        }
         walk.steps = limit;
         let mut next = 1;
         while next < walk.seen.len() {
@@ -282,6 +290,8 @@ impl<'a> Walk<'a> {
             return;
         }
         self.steps -= 1;
+        #[cfg(test)]
+        tests::VISITED.set(tests::VISITED.get() + 1);
         let next = depth.saturating_sub(1);
         match v {
             Value::Closure(c) => self.closure(c, depth),
@@ -408,7 +418,7 @@ pub(crate) fn release_scope(frame: &Arc<Frame>) -> bool {
     if Arc::strong_count(frame) == 1 {
         return frame.drain();
     }
-    release_frame(frame, &[(at(frame), 1)], STEPS)
+    release_frame(frame, &[(at(frame), 1)], 0)
 }
 
 /// End the scopes `ending`, held by the caller's environment, innermost first.
@@ -421,7 +431,7 @@ pub(crate) fn end_scopes(ending: &[Arc<Frame>]) -> usize {
         let freed = if Arc::strong_count(frame) == 1 {
             frame.drain()
         } else {
-            release_frame(frame, &holds(ending), STEPS)
+            release_frame(frame, &holds(ending), 0)
         };
         if freed {
             released += 1;
@@ -446,7 +456,7 @@ pub(crate) fn end_slots<'a>(slots: impl Iterator<Item = &'a Arc<Slot>> + Clone) 
             continue;
         }
         let held: Vec<(At, usize)> = slots.clone().map(|s| (at(s), 1)).collect();
-        if !release_slot(slot, &held, STEPS) {
+        if !release_slot(slot, &held, 0) {
             keep(Ended::Slot(Arc::downgrade(slot)));
         }
     }
@@ -489,18 +499,30 @@ impl Ended {
     }
 }
 
+struct Entry {
+    n: u64,
+    steps: usize,
+    ended: Ended,
+}
+
 thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(1) };
     /// The number of the last scope on the list, 0 when the list is empty.
     static LAST: Cell<u64> = const { Cell::new(0) };
     static LOOK_AT: Cell<usize> = const { Cell::new(MANY) };
     /// Numbered in the order the scopes ended.
-    static ENDED: RefCell<Vec<(u64, Ended)>> = const { RefCell::new(Vec::new()) };
+    static ENDED: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
 fn keep(ended: Ended) {
     let n = NEXT.get();
-    let kept = ENDED.try_with(|list| list.borrow_mut().push((n, ended)));
+    let kept = ENDED.try_with(|list| {
+        list.borrow_mut().push(Entry {
+            n,
+            steps: FIRST_STEPS,
+            ended,
+        });
+    });
     if kept.is_ok() {
         NEXT.set(n + 1);
         LAST.set(n);
@@ -520,7 +542,7 @@ pub(crate) fn settle(from: u64) {
     if LAST.get() < from {
         return;
     }
-    while look(from, NEAR, STEPS) && LAST.get() >= from {}
+    while look(from, NEAR, 0) && LAST.get() >= from {}
     settle_many();
 }
 
@@ -534,7 +556,7 @@ pub(crate) fn settle_many() {
     }
     let length = || ENDED.try_with(|list| list.borrow().len()).unwrap_or(0);
     if length() >= LOOK_AT.get() {
-        look(0, usize::MAX, STEPS);
+        look(0, usize::MAX, 0);
         LOOK_AT.set(MANY.max(2 * length()));
     }
 }
@@ -546,12 +568,12 @@ pub(crate) fn settle_all(from: u64) {
     }
 }
 
-/// Look at the last `most` scopes that ended since `from`. Returns whether
-/// none of them is left.
-fn look(from: u64, most: usize, limit: usize) -> bool {
+/// Look at the last `most` scopes that ended since `from`, each with its own
+/// steps and at least `least`. Returns whether none of them is left.
+fn look(from: u64, most: usize, least: usize) -> bool {
     let taken = ENDED.try_with(|list| {
         let mut list = list.borrow_mut();
-        let first = list.partition_point(|(n, _)| *n < from);
+        let first = list.partition_point(|e| e.n < from);
         let start = first.max(list.len().saturating_sub(most));
         list.split_off(start)
     });
@@ -564,10 +586,13 @@ fn look(from: u64, most: usize, limit: usize) -> bool {
     for _ in 0..2 {
         let mut freed = false;
         let mut left = Vec::new();
-        while let Some((n, ended)) = taken.pop() {
-            match ended.look(limit) {
+        while let Some(mut entry) = taken.pop() {
+            match entry.ended.look(entry.steps.max(least)) {
                 Some(true) => freed = true,
-                Some(false) => left.push((n, ended)),
+                Some(false) => {
+                    entry.steps = STEPS.min(2 * entry.steps);
+                    left.push(entry);
+                }
                 None => {}
             }
         }
@@ -580,11 +605,73 @@ fn look(from: u64, most: usize, limit: usize) -> bool {
     let none_left = taken.is_empty();
     let put_back = ENDED.try_with(|list| {
         let mut list = list.borrow_mut();
-        if let Some(&(first, _)) = taken.first() {
-            let start = list.partition_point(|(n, _)| *n < first);
+        if let Some(first) = taken.first().map(|e| e.n) {
+            let start = list.partition_point(|e| e.n < first);
             drop(list.splice(start..start, taken));
         }
-        LAST.set(list.last().map_or(0, |(n, _)| *n));
+        LAST.set(list.last().map_or(0, |e| e.n));
     });
     none_left && put_back.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use crate::{install_full_stdlib_with, read_spanned, Interpreter};
+
+    thread_local! {
+        /// How many values every walk on this thread visited.
+        pub(super) static VISITED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn visited(vm: bool, define: &str, ask: &str) -> usize {
+        let mut program: Interpreter<()> = Interpreter::new();
+        install_full_stdlib_with(&mut program, &mut ());
+        let mut run = |src: &str| {
+            let forms = read_spanned(src).expect("reads");
+            let ran = if vm {
+                program.eval_program_vm(&forms, &mut ())
+            } else {
+                program.eval_program(&forms, &mut ())
+            };
+            ran.expect("runs");
+        };
+        run(define);
+        let before = VISITED.get();
+        run(ask);
+        VISITED.get() - before
+    }
+
+    #[test]
+    fn a_call_does_not_pay_for_a_large_value_it_was_given() {
+        for vm in [false, true] {
+            let steps = visited(
+                vm,
+                "(define rows (map (lambda (i) (list i i)) (range 0 2000))) \
+                 (define (f r) (define own (lambda (y) (length r))) (own 1)) \
+                 (define (go-on n) (if (= n 0) 0 (begin (f rows) (go-on (- n 1)))))",
+                "(go-on 1000)",
+            );
+            assert!(
+                steps <= 1000 * 16,
+                "vm {vm}: {steps} values read for 1000 calls"
+            );
+        }
+    }
+
+    #[test]
+    fn functions_that_live_on_cost_a_bounded_look_each() {
+        for vm in [false, true] {
+            let steps = visited(
+                vm,
+                "(define (go-on n f) (if (= n 0) 0 (go-on (- n 1) (lambda (x) (+ 1 (f x))))))",
+                "(go-on 4000 (lambda (x) x))",
+            );
+            assert!(
+                steps <= 4000 * 200,
+                "vm {vm}: {steps} values read for 4000 functions"
+            );
+        }
+    }
 }

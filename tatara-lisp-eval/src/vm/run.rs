@@ -1134,6 +1134,14 @@ impl Vm {
         // depth and downgrade so the rest of the dispatch is uniform.
         let tail = tail && self.frames.len() > 1;
 
+        if let Some(spread) = self.spread(&callee, callee_idx) {
+            let (cc, args) = spread;
+            let arity = args.len();
+            self.stack.truncate(callee_idx + 1);
+            self.stack.extend(args);
+            return self.invoke_compiled(cc, arity, span, tail);
+        }
+
         // Branch on callee kind.
         match &callee {
             // VM-compiled closure (Foreign-tagged CompiledClosure).
@@ -1174,6 +1182,13 @@ impl Vm {
                     None
                 };
                 let result = interp.apply(&callee, args, host, span)?;
+                if !R::BLOCKS && Self::is_park(&result) {
+                    let word = match &callee {
+                        Value::NativeFn(f) => Some(&*f.name),
+                        _ => None,
+                    };
+                    return Err(VmError::Eval(crate::eval::waits_in_callback(word, span)));
+                }
                 if R::BLOCKS && Self::is_park(&result) {
                     // Put the stack back exactly as the Call found it and
                     // rewind to the Call itself, so `resume` re-executes it.
@@ -1206,6 +1221,27 @@ impl Vm {
                 at: span,
             }),
         }
+    }
+
+    fn spread(
+        &self,
+        callee: &Value,
+        callee_idx: usize,
+    ) -> Option<(Arc<CompiledClosure>, Vec<Value>)> {
+        if !matches!(callee, Value::NativeFn(f) if &*f.name == "apply") {
+            return None;
+        }
+        let [Value::Foreign(any), mid @ .., last] = &self.stack[callee_idx + 1..] else {
+            return None;
+        };
+        let cc = any.clone().downcast::<CompiledClosure>().ok()?;
+        let mut args = mid.to_vec();
+        match last {
+            Value::Nil => {}
+            Value::List(xs) => args.extend(xs.iter().cloned()),
+            _ => return None,
+        }
+        Some((cc, args))
     }
 
     fn invoke_compiled(
@@ -2111,6 +2147,59 @@ mod tests {
         );
         assert_eq!(mail.calls, 1, "and taken exactly once");
         assert!(mail.queue.is_empty());
+    }
+
+    fn told_later(src: &str) -> Result<(Value, usize), VmError> {
+        let chunk = compile(src);
+        let mut interp: Interpreter<Mail> = Interpreter::new();
+        crate::install_full_stdlib_with(&mut interp, &mut Mail::default());
+        install_awaitable_take(&mut interp);
+        let mut host = Mail::default();
+        let mut vm = Vm::new();
+        let mut waits = 0;
+        let mut progress = vm.step(chunk.clone(), &mut interp, &mut host)?;
+        loop {
+            match progress {
+                Progress::Done(v) => return Ok((v, waits)),
+                Progress::Blocked => {
+                    waits += 1;
+                    assert!(waits < 10, "never woke");
+                    host.queue.push_back(7);
+                }
+                Progress::Yielded => {}
+            }
+            progress = vm.resume(chunk.clone(), &mut interp, &mut host)?;
+        }
+    }
+
+    #[test]
+    fn a_wait_inside_an_applied_function_parks_and_wakes_once() {
+        for src in [
+            "(apply (lambda (x) (+ x (take))) (list 35))",
+            "(apply (lambda (x y) (+ x y (take))) 30 (list 5))",
+            "((lambda (f) (+ 0 (apply f (list)))) (lambda () (+ 35 (take))))",
+        ] {
+            let (v, waits) = told_later(src).expect(src);
+            assert!(matches!(v, Value::Int(42)), "{src}: got {v:?}");
+            assert_eq!(waits, 1, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_wait_inside_a_callback_is_refused_by_name_and_never_a_value() {
+        for src in [
+            "(map (lambda (x) (take)) (list 1))",
+            "(map (lambda (x) (+ x (take))) (list 1))",
+            "(reduce (lambda (a x) (+ a (take))) 0 (list 1))",
+            "(map take (list))",
+            "(map (lambda (x) (begin (take) 1)) (list 1))",
+            "((eval '(lambda (f) (+ 1 (take)))) 0)",
+        ] {
+            match told_later(src) {
+                Err(e) => assert!(e.to_string().contains("would wait inside"), "{src}: {e}"),
+                Ok((v, _)) => assert_eq!(src, "(map take (list))", "leaked {v:?}"),
+            }
+        }
     }
 
     /// Anti-vacuity: an awaitable whose `ready` is always true must NOT park.

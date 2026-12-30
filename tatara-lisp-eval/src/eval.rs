@@ -1255,9 +1255,21 @@ pub(crate) fn eval_in<H: 'static>(
                     return eval_special(sf, items, form.span, env, registry, expander, host);
                 }
             }
-            eval_application(items, form.span, env, registry, expander, host)
+            let out = eval_application(items, form.span, env, registry, expander, host)?;
+            if crate::vm::Vm::is_park(&out) {
+                return Err(waits_in_callback(items[0].as_symbol(), form.span));
+            }
+            Ok(out)
         }
     }
+}
+
+pub(crate) fn waits_in_callback(word: Option<&str>, at: Span) -> EvalError {
+    EvalError::native_fn(
+        Arc::<str>::from(word.unwrap_or("wait")),
+        "would wait inside a function that a built-in or an evaluated form runs, and such a call cannot be set aside; wait outside it",
+        at,
+    )
 }
 
 fn eval_atom(a: &Atom, span: Span, env: &Env) -> Result<Value> {

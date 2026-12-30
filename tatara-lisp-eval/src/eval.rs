@@ -77,6 +77,9 @@ pub struct Interpreter<H> {
     /// Run when this interpreter is dropped, before its frames are released
     /// ([`Self::on_release`]). Never inherited by a fork.
     release_hooks: Vec<Box<dyn Fn() + Send + Sync>>,
+    /// The scopes that ended since this interpreter began are looked at once
+    /// more when it dies.
+    began: u64,
 }
 
 /// A dead interpreter frees the frames it owns.
@@ -107,7 +110,9 @@ impl<H> Drop for Interpreter<H> {
         for hook in self.release_hooks.drain(..) {
             hook();
         }
+        crate::closed::settle_all(self.began);
         self.globals.release_own_frames();
+        crate::closed::settle_all(self.began);
     }
 }
 
@@ -122,6 +127,7 @@ impl<H: 'static> Interpreter<H> {
             macro_expansion_limit: DEFAULT_MACRO_EXPANSION_LIMIT,
             current_module: None,
             release_hooks: Vec::new(),
+            began: crate::closed::mark(),
         }
     }
 
@@ -173,7 +179,26 @@ impl<H: 'static> Interpreter<H> {
             macro_expansion_limit: self.macro_expansion_limit,
             current_module: self.current_module.clone(),
             release_hooks: Vec::new(),
+            began: crate::closed::mark(),
         }
+    }
+
+    /// End this program: unbind every name it defined, whatever still holds
+    /// it, then drop the interpreter.
+    ///
+    /// Dropping an interpreter frees only what it can prove nothing reaches,
+    /// and a closure in a host value it cannot see into keeps the whole
+    /// program. A host that is done with a program and everything it answered
+    /// says so here.
+    ///
+    /// **Every value of this program stops working**: a closure it returned
+    /// no longer finds the program's names, and neither does a fork of it that
+    /// still lives. Call it after the answer is text or data, and after every
+    /// fork is gone. What the interpreter itself was forked from is not
+    /// touched.
+    pub fn end(self) {
+        crate::closed::settle_all(self.began);
+        self.globals.clear_own_frames();
     }
 
     /// Run `hook` when this interpreter is dropped, before its frames are
@@ -1972,6 +1997,7 @@ fn call_closure_body<H: 'static>(
     expander: &SpannedExpander,
     host: &mut H,
 ) -> Result<Value> {
+    let ended = crate::closed::mark();
     let mut current = closure;
     let mut current_args = args;
     let mut current_span = call_span;
@@ -2035,6 +2061,7 @@ fn call_closure_body<H: 'static>(
                 }
                 let finished = std::mem::replace(&mut current, next);
                 Env::drop_releasing_defining_frame(finished);
+                crate::closed::settle_many();
                 current_args = next_args;
                 current_span = next_span;
             }
@@ -2042,6 +2069,7 @@ fn call_closure_body<H: 'static>(
         }
     };
     Env::drop_releasing_defining_frame(current);
+    crate::closed::settle(ended);
     outcome
 }
 

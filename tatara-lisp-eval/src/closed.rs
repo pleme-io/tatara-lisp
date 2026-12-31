@@ -341,7 +341,7 @@ impl<'a> Walk<'a> {
     /// reached from both while its own count is one.
     fn list(&mut self, list: &List, depth: usize) {
         if list.sole() {
-            for v in list.iter() {
+            for v in list {
                 self.value(v, depth);
             }
         }
@@ -662,16 +662,26 @@ mod tests {
 
     #[test]
     fn functions_that_live_on_cost_a_bounded_look_each() {
-        for vm in [false, true] {
-            let steps = visited(
-                vm,
-                "(define (go-on n f) (if (= n 0) 0 (go-on (- n 1) (lambda (x) (+ 1 (f x))))))",
-                "(go-on 4000 (lambda (x) x))",
-            );
-            assert!(
-                steps <= 4000 * 200,
-                "vm {vm}: {steps} values read for 4000 functions"
-            );
-        }
+        let count = || {
+            [false, true].map(|vm| {
+                visited(
+                    vm,
+                    "(define (go-on n f) \
+                       (if (= n 0) 0 (go-on (- n 1) (lambda (x) (+ 1 (f x))))))",
+                    "(go-on 4000 (lambda (x) x))",
+                )
+            })
+        };
+        // Dropping a chain of functions takes a stack as deep as the chain.
+        let steps = std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(count)
+            .expect("a thread")
+            .join()
+            .expect("runs");
+        assert!(
+            steps.iter().all(|n| *n <= 4000 * 200),
+            "walker, vm: {steps:?} values read for 4000 functions"
+        );
     }
 }

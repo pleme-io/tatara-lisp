@@ -42,7 +42,7 @@ struct Program {
     on: On,
 }
 
-fn cell_of<'a>(v: &'a Value, span: Span) -> Result<&'a ValueCell, EvalError> {
+fn cell_of(v: &Value, span: Span) -> Result<&ValueCell, EvalError> {
     match v {
         Value::Foreign(any) => any
             .downcast_ref::<ValueCell>()

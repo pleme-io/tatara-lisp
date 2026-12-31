@@ -372,10 +372,13 @@ struct Frame {
 
 /// A frame that goes takes its cells with it. A cell a closure captured is
 /// shared with that closure, and a `letrec` stores the closure in the cell it
-/// captures, so the two would hold each other after the frame is gone.
+/// captures, so the two would hold each other after the frame is gone. The
+/// frame lets go of its own handles first, so that they keep no scope.
 impl Drop for Frame {
     fn drop(&mut self) {
         crate::closed::end_slots(self.local_cells.values());
+        self.local_cells.clear();
+        self.captures.clear();
         crate::closed::settle(self.ended);
     }
 }

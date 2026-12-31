@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(crate::vm::run::LIFTS.with(std::cell::Cell::get) - before, 2);
     }
 
-    fn with_never_ready(src: &str, vm: bool) -> Value {
+    fn with_never_ready(src: &str, vm: bool) -> Result<Value, crate::EvalError> {
         let mut i: Interpreter<NoHost> = Interpreter::new();
         install_full_stdlib_with(&mut i, &mut NoHost);
         i.register_awaitable_fn(
@@ -528,17 +528,16 @@ mod tests {
         } else {
             i.eval_program(&forms, &mut NoHost)
         }
-        .unwrap_or_else(|e| panic!("{src} on vm={vm}: {e:?}"))
     }
 
     #[test]
-    fn a_park_inside_a_callback_answers_what_the_walker_answers() {
-        let src = "(let ((n 0))
-                     (list (length (map (lambda (x) (set! n (+ n 1)) (never-ready) x) (list 1 2 3))) n))";
-        let tree = with_never_ready(src, false);
-        let vm = with_never_ready(src, true);
-        assert_eq!(format!("{tree}"), "(3 3)");
-        assert_eq!(format!("{vm}"), format!("{tree}"));
+    fn a_wait_inside_a_callback_is_the_same_named_error_on_both_and_never_a_value() {
+        let src = "(map (lambda (x) (never-ready) x) (list 1 2 3))";
+        for vm in [false, true] {
+            let said = with_never_ready(src, vm).unwrap_err().to_string();
+            assert!(said.contains("never-ready"), "vm={vm}: {said}");
+            assert!(said.contains("wait outside it"), "vm={vm}: {said}");
+        }
     }
 
     #[test]

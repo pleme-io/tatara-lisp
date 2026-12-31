@@ -17,6 +17,7 @@
 
 pub mod build_check;
 pub mod channel;
+mod closed;
 pub mod code;
 pub mod env;
 pub mod error;
@@ -42,6 +43,7 @@ pub mod value;
 pub mod vm;
 pub mod words;
 
+pub use closed::ValueCell;
 pub use env::{Env, EnvStamp, Seal};
 pub use error::{EvalError, Result};
 pub use eval::{HeadBinding, Interpreter};

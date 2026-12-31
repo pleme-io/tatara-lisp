@@ -695,6 +695,7 @@ impl<H: 'static> Decoder<'_, H> {
             stack_base: frame.stack_base,
             captures,
             local_cells,
+            ended: crate::closed::mark(),
             handlers: frame
                 .handlers
                 .iter()

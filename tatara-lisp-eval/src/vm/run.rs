@@ -365,6 +365,7 @@ struct Frame {
     local_cells: Cells,
     /// Active error handlers on this frame, innermost last.
     handlers: Vec<HandlerRecord>,
+    ended: u64,
 }
 
 /// A frame that goes takes its cells with it. A cell a closure captured is
@@ -372,40 +373,10 @@ struct Frame {
 /// captures, so the two would hold each other after the frame is gone.
 impl Drop for Frame {
     fn drop(&mut self) {
-        release_rings(&self.local_cells);
-    }
-}
-
-/// Empty each cell whose only holders are its frame and the captures of the
-/// one closure it holds, a closure nothing else holds: the ring a `letrec`
-/// builds, which nothing outside can reach. A closure that was returned or
-/// stored elsewhere has another holder, and its cell is left as it is.
-fn release_rings(cells: &Cells) {
-    for cell in cells.values() {
-        let freed = {
-            let Ok(mut held) = cell.lock() else {
-                continue;
-            };
-            let Value::Foreign(any) = &*held else {
-                continue;
-            };
-            if Arc::strong_count(any) != 1 {
-                continue;
-            }
-            let Some(closure) = any.downcast_ref::<CompiledClosure>() else {
-                continue;
-            };
-            let own = closure
-                .captures
-                .iter()
-                .filter(|c| Arc::ptr_eq(c, cell))
-                .count();
-            if own == 0 || Arc::strong_count(cell) != 1 + own {
-                continue;
-            }
-            std::mem::replace(&mut *held, Value::Nil)
-        };
-        drop(freed);
+        crate::closed::end_slots(self.local_cells.values());
+        self.local_cells.clear();
+        self.captures.clear();
+        crate::closed::settle(self.ended);
     }
 }
 
@@ -616,6 +587,7 @@ impl Vm {
             captures: Vec::new(),
             local_cells: Cells::default(),
             handlers: Vec::new(),
+            ended: crate::closed::mark(),
         };
         // Reserve slots for locals.
         for _ in 0..top_locals {
@@ -665,6 +637,7 @@ impl Vm {
                 captures: Vec::new(),
                 local_cells: Cells::default(),
                 handlers: Vec::new(),
+                ended: crate::closed::mark(),
             });
             for _ in 0..top_locals {
                 self.stack.push(Value::Nil);
@@ -1284,8 +1257,9 @@ impl Vm {
             f.chunk = Arc::clone(&cc.chunk);
             f.ip = 0;
             f.captures = cc.captures.clone();
-            release_rings(&f.local_cells);
+            crate::closed::end_slots(f.local_cells.values());
             f.local_cells.clear();
+            crate::closed::settle_many();
             f.handlers.clear();
             // stack_base relative to locals_base stays the same.
             f.stack_base = f.locals_base + body.locals;
@@ -1302,6 +1276,7 @@ impl Vm {
                 captures: cc.captures.clone(),
                 local_cells: Cells::default(),
                 handlers: Vec::new(),
+                ended: crate::closed::mark(),
             });
         }
         Ok(())

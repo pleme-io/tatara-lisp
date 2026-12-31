@@ -202,10 +202,22 @@ impl fmt::Debug for List {
 /// A persistent hash map (HAMT): O(1) clone, O(log n) insert, remove and
 /// lookup. Iteration order is unspecified, as it was for the `HashMap` it
 /// replaces.
-#[derive(Clone, Default)]
-pub struct Map(imbl::HashMap<MapKey, Value>);
+#[derive(Default)]
+pub struct Map(imbl::HashMap<MapKey, Value>, std::sync::atomic::AtomicBool);
+
+impl Clone for Map {
+    fn clone(&self) -> Self {
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        Map(self.0.clone(), std::sync::atomic::AtomicBool::new(true))
+    }
+}
 
 impl Map {
+    #[must_use]
+    pub fn sole(&self) -> bool {
+        !self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -269,7 +281,10 @@ impl IntoIterator for Map {
 
 impl FromIterator<(MapKey, Value)> for Map {
     fn from_iter<I: IntoIterator<Item = (MapKey, Value)>>(iter: I) -> Self {
-        Map(iter.into_iter().collect())
+        Map(
+            iter.into_iter().collect(),
+            std::sync::atomic::AtomicBool::new(false),
+        )
     }
 }
 

@@ -104,6 +104,78 @@ Closures capture `Env` by `Arc`-clone at lambda-creation time. `set!` mutates
 the captured frame, not the enclosing caller's frame — standard lexical
 semantics.
 
+## When a scope is freed
+
+A scope and the closures it binds hold each other, so reference counts alone
+never free them. `src/closed.rs` holds the one proof both executors use.
+
+**The proof.** Start from the scope and collect everything reached from it.
+For each thing, compare the handles that exist with the handles found inside
+the group and those the caller holds.
+
+| Found | Result |
+|---|---|
+| Every handle is explained | The scope is freed |
+| A thing has one handle more | It is live, and so is all it reaches |
+| The scope is live | It is kept |
+
+**What the walk does not count.** Each of these leaves a handle unexplained,
+so an error keeps memory and never takes a name from a closure that runs:
+
+- a host value of an unknown type (`ValueCell` is known)
+- a lock another holder has
+- a list or map that was ever cloned, since it can share nodes with its clone
+- a scope that is still open
+- a program's own frame, unless it is the one asked about
+
+**When it looks.** A scope can end while its closure is still an argument or
+the result. It then goes on a list of the thread, held weakly.
+
+| Moment | Which scopes | Values read past the scope's own contents |
+|---|---|---|
+| The scope ends, also at a last call | that one | 0 |
+| The call that made it ends | the 2 newest, then more while all are freed | 32, doubled at each failed look, at most 256 |
+| The list is twice as long as the last look left it, and has 64 or more | all | the same |
+| The interpreter dies | all since it began | 4096 |
+| The interpreter dies | its own frames | no limit |
+
+The first look reads only what the scope owns, so a call does not pay for a
+large value it was given. A VM frame drops its own cells and captures before
+it looks, or they would keep the scopes alive.
+
+**Known limits**
+
+- A dead group past the last limit stays. So does one behind a value the walk
+  cannot see. `Interpreter::end` unbinds a program's own names, whatever still
+  holds them. After it, no value or fork of that program works.
+- The list belongs to one thread. An interpreter that dies on another thread
+  does not look at it.
+- Open: dropping a long chain of closures recurses. On a 2 MiB test thread in
+  a debug build it overflows the stack between 2000 and 2500 closures on the
+  walker, and between 3000 and 3500 on the VM. v0.4.34 does the same.
+
+**Cost**, v0.4.34 → this change: `examples/scope_cost.rs` at `opt-level = 3`,
+x86_64 Linux, the middle of 3 runs.
+
+| Case | Walker ms | VM ms | Peak MB |
+|---|---|---|---|
+| a small program | 0.026 → 0.027 | 0.029 → 0.029 | same |
+| 200000 plain calls | 127 → 128 | 61 → 63 | same |
+| `fib 24` | 65 → 66 | 31 → 31 | same |
+| 50000 calls that bind a local function | 50 → 55 | 26 → 27 | same |
+| 50000 calls that hand a lambda to the last call | 71 → 78 | 39 → 44 | same |
+| 20000 calls that hand a lambda to a function that maps it | 51 → 51 | 37 → 39 | walker 196 → 4 |
+| 20000 functions that live on | 42 → 51 | 23 → 28 | walker 208 → 37 |
+| a chain of 5000 functions | 7 → 3 | 1.6 → 5.3 | about the same |
+| 10000 calls beside a list of 2000 rows | 11 → 13 | 7.5 → 8.4 | same |
+
+An argument to the example picks the cases whose executor and name contain it,
+as in `vm fib 24`, so the peak it prints is that of one case.
+
+`tests/ended_scopes.rs` counts freed scopes with a value that counts its own
+drop. It skips `delay` on the VM, which gives it the program's names and not
+the scope's.
+
 ## Host context
 
 The evaluator is generic over a host context type `HostCtx` supplied by the

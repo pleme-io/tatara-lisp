@@ -20,22 +20,13 @@
 //! which is in turn required so channels can carry closures across
 //! cooperative tasks.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use arc_swap::ArcSwapOption;
 
-use crate::value::{Closure, PromiseState, Value};
-
-/// How deep [`handles_to_frame`] will walk a value graph before giving up.
-///
-/// Giving up is the conservative answer — it refuses a release rather than
-/// permitting one — so the only cost of the bound is a frame that keeps
-/// leaking exactly as it does today. Far above any hand-built nesting; far
-/// below the recursion depth that would blow the stack inside a destructor,
-/// which is the one place a crash has no useful backtrace.
-const MAX_VALUE_DEPTH: usize = 64;
+use crate::closed;
+use crate::value::{Closure, Value};
 
 /// Why an environment's lower frames are closed to `set!`.
 ///
@@ -260,6 +251,7 @@ pub struct Frame {
     /// Skipping only ever declines a release, so the flag cannot make one
     /// wrong.
     scope_open: AtomicBool,
+    program: bool,
     version: AtomicU64,
 }
 
@@ -279,6 +271,7 @@ impl Default for Frame {
             bindings: RwLock::default(),
             sealed: OnceLock::new(),
             scope_open: AtomicBool::new(true),
+            program: false,
             version: AtomicU64::new(0),
         }
     }
@@ -287,6 +280,50 @@ impl Default for Frame {
 impl Frame {
     fn new() -> Self {
         Self::default()
+    }
+
+    fn of_a_program() -> Self {
+        Self {
+            program: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn end_scope(&self) {
+        self.scope_open.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn is_ended_scope(self: &Arc<Self>) -> bool {
+        !self.program
+            && !self.is_frozen()
+            && (!self.scope_open.load(Ordering::Acquire) || Arc::strong_count(self) == 1)
+    }
+
+    pub(crate) fn each(&self, f: impl FnMut(&Value)) {
+        if self.is_frozen() {
+            if let Some(published) = self.slot().load_full() {
+                published.values().for_each(f);
+            }
+        } else if let Ok(bindings) = self.bindings.try_read() {
+            bindings.values().for_each(f);
+        }
+    }
+
+    pub(crate) fn drain(&self) -> bool {
+        let Ok(mut bindings) = self.bindings.write() else {
+            return false;
+        };
+        let drained = std::mem::take(&mut *bindings);
+        let published = if self.is_frozen() {
+            self.slot().swap(None)
+        } else {
+            None
+        };
+        self.wrote();
+        drop(bindings);
+        drop(drained);
+        drop(published);
+        true
     }
 
     fn holding(bindings: Bindings) -> Self {
@@ -494,7 +531,7 @@ impl Default for Env {
 impl Env {
     pub fn new() -> Self {
         Self {
-            frames: vec![Arc::new(Frame::new())],
+            frames: vec![Arc::new(Frame::of_a_program())],
             write_floor: 0,
             seal: None,
             moves: None,
@@ -521,7 +558,7 @@ impl Env {
         let mut env = self.clone();
         env.write_floor = env.frames.len();
         env.seal = Some(reason);
-        env.push();
+        env.frames.push(Arc::new(Frame::of_a_program()));
         env
     }
 
@@ -672,6 +709,10 @@ impl Env {
         false
     }
 
+    pub(crate) fn frames(&self) -> &[Arc<Frame>] {
+        &self.frames
+    }
+
     pub fn frame_depth(&self) -> usize {
         self.frames.len()
     }
@@ -720,7 +761,7 @@ impl Env {
     /// Neither is a memory-safety problem — `Arc` keeps the allocation alive
     /// whatever we do — but clearing the map would silently unbind names
     /// something live is still reading, which is worse than the leak. So a
-    /// frame is released only when [`release_if_closed`] can
+    /// frame is released only when `crate::closed` can
     /// *prove* nothing outside this environment and its own self-referential
     /// bindings can reach it; when the proof fails the frame is left exactly
     /// as it is today. That trades completeness for soundness, never the other
@@ -729,13 +770,13 @@ impl Env {
     /// Both hazards are gated in `tests/interpreter_release.rs`, each with the
     /// recorded red run it goes red on when the guard is removed.
     pub fn release_own_frames(&mut self) -> usize {
-        let mut released = 0;
+        closed::release_program(&self.frames[self.write_floor..])
+    }
+
+    pub(crate) fn clear_own_frames(&self) {
         for frame in &self.frames[self.write_floor..] {
-            if release_if_closed(frame, frames_pointing_at(self, frame)) {
-                released += 1;
-            }
+            frame.drain();
         }
-        released
     }
 
     /// Release the frames a scope pushed onto this environment, now that the
@@ -765,14 +806,7 @@ impl Env {
     /// the interpreter dies.
     pub fn release_scope_frames(&self, keep: usize) -> usize {
         let floor = keep.max(self.write_floor + 1);
-        let mut released = 0;
-        for frame in self.frames.iter().skip(floor).rev() {
-            frame.scope_open.store(false, Ordering::Release);
-            if release_if_closed(frame, frames_pointing_at(self, frame)) {
-                released += 1;
-            }
-        }
-        released
+        closed::end_scopes(self.frames.get(floor..).unwrap_or_default())
     }
 
     /// Release the innermost frame, for a scope that pushed exactly one.
@@ -818,7 +852,7 @@ impl Env {
             return;
         }
         drop(closure);
-        release_if_closed(&frame, 1);
+        closed::release_scope(&frame);
     }
 
     /// Iterate every binding in the OUTERMOST (root) frame as
@@ -830,264 +864,6 @@ impl Env {
             .first()
             .map(|root| root.entries())
             .unwrap_or_default()
-    }
-}
-
-/// How many of `env`'s frame slots are this very `frame`.
-///
-/// A count rather than a bool because the same `Env` may legitimately hold
-/// several distinct handles to one frame, and the exclusivity equation in
-/// [`release_if_closed`] balances handles, not environments.
-fn frames_pointing_at(env: &Env, frame: &Arc<Frame>) -> usize {
-    env.frames.iter().filter(|f| Arc::ptr_eq(f, frame)).count()
-}
-
-/// Clear `frame`'s bindings if nothing but the caller's `held` handles and
-/// the frame's own contents can reach it. Returns whether it did.
-///
-/// One equation decides it:
-///
-/// ```text
-/// Arc::strong_count(frame) == held + handles held inside frame
-/// ```
-///
-/// It is sound because the right-hand side can only ever be an
-/// *under*-count, and an under-count fails the equation, which refuses the
-/// release. Every handle counted sits behind an `Arc` whose strong count is
-/// exactly 1, so there is precisely one path to it and it cannot be counted
-/// twice. Anything [`handles_to_frame`] cannot see through — a
-/// `Value::Foreign` the host defined, a value something else also holds, a
-/// persistent list — contributes zero to the right-hand side while still
-/// contributing to `strong_count`, so it makes the equation fail rather than
-/// pass.
-///
-/// When the count is already `held`, nothing inside the frame can hold a
-/// handle either (it would be counted), so the equation holds with no walk.
-/// That is the common case — a call that bound no closure — and it costs one
-/// lock and the map drop the frame's own drop would have paid.
-fn release_if_closed(frame: &Arc<Frame>, held: usize) -> bool {
-    let strong = Arc::strong_count(frame);
-    // A poisoned frame is one whose contents cannot be trusted to be walked;
-    // refuse rather than guess.
-    let Ok(bindings) = frame.bindings.write() else {
-        return false;
-    };
-    let published = if frame.is_frozen() {
-        frame.slot().load_full()
-    } else {
-        None
-    };
-    if strong != held {
-        let walked: &Bindings = published.as_deref().unwrap_or(&*bindings);
-        let mut aliased: HashMap<*const Closure, (usize, &Arc<Closure>)> = HashMap::new();
-        let mut compiled: HashMap<
-            *const (),
-            (
-                usize,
-                &crate::vm::run::CompiledClosure,
-                &Arc<dyn std::any::Any + Send + Sync>,
-            ),
-        > = HashMap::new();
-        let mut internal = 0usize;
-        for value in walked.values() {
-            match value {
-                Value::Closure(c) if Arc::strong_count(c) > 1 => {
-                    aliased.entry(Arc::as_ptr(c)).or_insert((0, c)).0 += 1;
-                }
-                Value::Foreign(any) if Arc::strong_count(any) > 1 => {
-                    match any.downcast_ref::<crate::vm::run::CompiledClosure>() {
-                        Some(cc) => {
-                            compiled
-                                .entry(Arc::as_ptr(any).cast::<()>())
-                                .or_insert((0, cc, any))
-                                .0 += 1;
-                        }
-                        None => internal += handles_to_frame(frame, value, MAX_VALUE_DEPTH),
-                    }
-                }
-                other => internal += handles_to_frame(frame, other, MAX_VALUE_DEPTH),
-            }
-        }
-        internal += aliased
-            .values()
-            .filter(|(slots, c)| Arc::strong_count(c) == *slots)
-            .map(|(_, c)| frames_pointing_at(&c.captured_env, frame))
-            .sum::<usize>();
-        internal += compiled
-            .values()
-            .filter(|(slots, _, any)| Arc::strong_count(any) == *slots)
-            .map(|(_, cc, _)| compiled_handles(frame, cc, MAX_VALUE_DEPTH))
-            .sum::<usize>();
-        if strong != held + internal {
-            return false;
-        }
-    }
-    // Take the map out from under the lock, then drop it with the guard
-    // already gone. The values being dropped own `Env`s that own
-    // `Arc<Frame>`s, and releasing the last handle to a frame drops ITS map in
-    // turn — an unbounded drop chain that has no business running inside this
-    // critical section.
-    let mut bindings = bindings;
-    let drained = std::mem::take(&mut *bindings);
-    if published.is_some() {
-        frame.slot().store(None);
-    }
-    frame.wrote();
-    drop(bindings);
-    drop(drained);
-    drop(published);
-    true
-}
-
-/// How many `Arc<Frame>` handles to `frame` live inside `value`, counting
-/// only what can be proven to sit on exactly one path from the frame.
-///
-/// Read the arms with one question in mind — *can this ever return MORE
-/// handles than really exist?* It cannot, because there are only two shapes
-/// of arm and neither can over-count:
-///
-/// - **descend** — permitted only through an `Arc` whose strong count is 1, so
-///   the value has exactly one owner, lies on exactly one path, and cannot be
-///   reached and counted a second time;
-/// - **zero** — a variant that carries no `Env`, a value something else also
-///   holds, a payload this crate cannot see inside, a poisoned lock, or the
-///   depth bound. If such a value *does* hold a handle, zero under-counts,
-///   the equation fails, and the release is declined.
-///
-/// An aliased value counts zero rather than refusing the whole frame: a
-/// parameter bound to a global function is aliased by the global and holds no
-/// handle to this frame, and refusing on it would leave every frame that has
-/// one in a ring.
-///
-/// Lists and maps are never descended. They are persistent: two lists built
-/// one from the other share their nodes, so an element is reachable from both
-/// while the element's own `Arc` count stays 1. Counting through them counted
-/// one closure twice and released a frame a live closure was still reading
-/// (`tests/scope_release.rs`).
-/// The handles to `frame` an environment a uniquely held closure captured
-/// carries: its own references to the frame, and those inside every other
-/// frame of it that nothing else holds. A closure passed as an argument lives
-/// in the call frame the returned closure captured, so its handle to the
-/// globals sits one frame away; a frame with a second holder, a sealed frame
-/// or one whose lock is taken counts zero, which declines the release.
-fn handles_in_env(frame: &Arc<Frame>, env: &Env, depth: usize) -> usize {
-    let mut n = frames_pointing_at(env, frame);
-    let mut lists: HashMap<*const crate::persist::List, (usize, Arc<crate::persist::List>)> =
-        HashMap::new();
-    for inner in &env.frames {
-        if Arc::ptr_eq(inner, frame) || Arc::strong_count(inner) != 1 || inner.is_frozen() {
-            continue;
-        }
-        let Ok(bindings) = inner.bindings.try_read() else {
-            continue;
-        };
-        for v in bindings.values() {
-            match v {
-                Value::List(l) if Arc::strong_count(l) > 1 && l.sole() => {
-                    lists.entry(Arc::as_ptr(l)).or_insert((0, l.clone())).0 += 1;
-                }
-                other => n += handles_to_frame(frame, other, depth),
-            }
-        }
-    }
-    for (slots, l) in lists.values() {
-        if Arc::strong_count(l) == slots + 1 {
-            n += l
-                .iter()
-                .map(|v| handles_to_frame(frame, v, depth.saturating_sub(1)))
-                .sum::<usize>();
-        }
-    }
-    n
-}
-
-/// The handles a VM-compiled closure holds to `frame`: through the globals
-/// snapshot it carries, and through each capture cell only it holds.
-fn compiled_handles(
-    frame: &Arc<Frame>,
-    cc: &crate::vm::run::CompiledClosure,
-    next: usize,
-) -> usize {
-    let mut n = frames_pointing_at(&cc.globals, frame);
-    for cell in &cc.captures {
-        if Arc::strong_count(cell) == 1 {
-            if let Ok(captured) = cell.lock() {
-                n += handles_to_frame(frame, &captured, next);
-            }
-        }
-    }
-    n
-}
-
-fn handles_to_frame(frame: &Arc<Frame>, value: &Value, depth: usize) -> usize {
-    let Some(next) = depth.checked_sub(1) else {
-        return 0;
-    };
-    match value {
-        // The cycle `sf_define` builds, and the one this whole operation is
-        // for: the frame owns the closure, the closure owns an env, that env
-        // owns the frame.
-        Value::Closure(c) if Arc::strong_count(c) == 1 => {
-            handles_in_env(frame, &c.captured_env, next)
-        }
-        // The same ring through `sf_delay`: a pending promise's thunk is a
-        // closure over the env the promise is bound in.
-        Value::Promise(p) if Arc::strong_count(p) == 1 => {
-            let Ok(state) = p.lock() else {
-                return 0;
-            };
-            match &*state {
-                PromiseState::Pending(thunk) if Arc::strong_count(thunk) == 1 => {
-                    handles_in_env(frame, &thunk.captured_env, next)
-                }
-                PromiseState::Pending(_) => 0,
-                PromiseState::Forced(v) => handles_to_frame(frame, v, next),
-            }
-        }
-        Value::Error(e) if Arc::strong_count(e) == 1 => e
-            .data
-            .iter()
-            .map(|(k, v)| handles_to_frame(frame, k, next) + handles_to_frame(frame, v, next))
-            .sum(),
-        // The VM's callable is a `Value::Foreign`, not a `Value::Closure` —
-        // `CompiledClosure` carries a snapshot of the globals env, so a
-        // VM-defined function closes the identical ring through a variant that
-        // reads as opaque. Downcasting is not a special case for the VM so
-        // much as the reason `Foreign` cannot simply be assumed inert.
-        Value::Foreign(any) => match any.downcast_ref::<crate::vm::run::CompiledClosure>() {
-            Some(cc) if Arc::strong_count(any) == 1 => compiled_handles(frame, cc, next),
-            // An aliased compiled closure, or any other host-owned payload.
-            // Zero here is deliberate rather than lazy: it is the under-count,
-            // and an under-count refuses the release. So a host that boxes an
-            // `Env` in a `Foreign` costs us the leak, never a cleared frame it
-            // is still reading — while a host handle that boxes no `Env` at
-            // all, which is nearly all of them, stops blocking reclamation of
-            // the frame it happens to be bound in.
-            _ => 0,
-        },
-        // Aliased, so on more than one path; persistent, so possibly on more
-        // than one path whatever its own count says; or carrying no `Env` by
-        // construction (a scalar, an interned name, a registry key, source
-        // text). All three count zero.
-        // A list held once that shares no tree node with another list reaches
-        // its elements alone, so they count as this list's.
-        Value::List(l) if Arc::strong_count(l) == 1 && l.sole() => {
-            l.iter().map(|v| handles_to_frame(frame, v, next)).sum()
-        }
-        Value::Closure(_)
-        | Value::Promise(_)
-        | Value::List(_)
-        | Value::Map(_)
-        | Value::Error(_)
-        | Value::Nil
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Str(_)
-        | Value::Symbol(_)
-        | Value::Keyword(_)
-        | Value::NativeFn(_)
-        | Value::Sexp(..) => 0,
     }
 }
 

@@ -137,7 +137,7 @@ pub fn install_primitives<H: 'static>(interp: &mut Interpreter<H>) {
     interp.register_fn("+", Arity::AtLeast(0), prim_add::<H>);
     interp.register_fn("-", Arity::AtLeast(1), prim_sub::<H>);
     interp.register_fn("*", Arity::AtLeast(0), |args: &[Value], _h: &mut H, sp| {
-        reduce_numeric(args, sp, "*", 1, 1.0, i64::checked_mul, |a, b| a * b)
+        reduce_numeric(args, sp, "*", 1, i64::checked_mul, |a, b| a * b)
     });
     interp.register_fn(
         "wrapping-add",
@@ -194,30 +194,14 @@ pub fn install_primitives<H: 'static>(interp: &mut Interpreter<H>) {
         "min",
         Arity::AtLeast(1),
         |args: &[Value], _h: &mut H, sp| {
-            reduce_numeric(
-                args,
-                sp,
-                "min",
-                i64::MAX,
-                f64::INFINITY,
-                |a, b| Some(a.min(b)),
-                f64::min,
-            )
+            reduce_numeric(args, sp, "min", i64::MAX, |a, b| Some(a.min(b)), f64::min)
         },
     );
     interp.register_fn(
         "max",
         Arity::AtLeast(1),
         |args: &[Value], _h: &mut H, sp| {
-            reduce_numeric(
-                args,
-                sp,
-                "max",
-                i64::MIN,
-                f64::NEG_INFINITY,
-                |a, b| Some(a.max(b)),
-                f64::max,
-            )
+            reduce_numeric(args, sp, "max", i64::MIN, |a, b| Some(a.max(b)), f64::max)
         },
     );
 
@@ -1039,39 +1023,28 @@ fn reduce_numeric(
     args: &[Value],
     sp: Span,
     op: &'static str,
-    int_init: i64,
-    float_init: f64,
+    of_none: i64,
     fi: impl Fn(i64, i64) -> Option<i64>,
     ff: impl Fn(f64, f64) -> f64,
 ) -> Result<Value> {
-    // All-int fast path. Promote to float on first Float encountered.
-    let mut saw_float = false;
-    let mut acc_i = int_init;
-    let mut acc_f = float_init;
+    let mut acc: Option<NumVal> = None;
     for a in args {
-        match as_number_either(a, sp)? {
-            NumVal::I(n) => {
-                if saw_float {
-                    acc_f = ff(acc_f, n as f64);
-                } else {
-                    acc_i = fi(acc_i, n).ok_or(EvalError::IntegerOverflow { op, at: sp })?;
-                }
+        let next = as_number_either(a, sp)?;
+        acc = Some(match (acc, next) {
+            (None, first) => first,
+            (Some(NumVal::I(x)), NumVal::I(y)) => {
+                NumVal::I(fi(x, y).ok_or(EvalError::IntegerOverflow { op, at: sp })?)
             }
-            NumVal::F(n) => {
-                if !saw_float {
-                    acc_f = ff(acc_i as f64, n);
-                    saw_float = true;
-                } else {
-                    acc_f = ff(acc_f, n);
-                }
-            }
-        }
+            (Some(NumVal::I(x)), NumVal::F(y)) => NumVal::F(ff(x as f64, y)),
+            (Some(NumVal::F(x)), NumVal::I(y)) => NumVal::F(ff(x, y as f64)),
+            (Some(NumVal::F(x)), NumVal::F(y)) => NumVal::F(ff(x, y)),
+        });
     }
-    if saw_float {
-        Ok(Value::Float(acc_f))
-    } else {
-        Ok(Value::Int(acc_i))
-    }
+    Ok(match acc {
+        None => Value::Int(of_none),
+        Some(NumVal::I(n)) => Value::Int(n),
+        Some(NumVal::F(n)) => Value::Float(n),
+    })
 }
 
 pub(crate) fn prim_sub<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {
@@ -1179,7 +1152,7 @@ fn prim_div<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {
 }
 
 pub(crate) fn prim_add<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {
-    reduce_numeric(args, sp, "+", 0, 0.0, i64::checked_add, |a, b| a + b)
+    reduce_numeric(args, sp, "+", 0, i64::checked_add, |a, b| a + b)
 }
 
 pub(crate) fn prim_num_eq<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Result<Value> {

@@ -251,7 +251,6 @@ pub struct Frame {
     /// Skipping only ever declines a release, so the flag cannot make one
     /// wrong.
     scope_open: AtomicBool,
-    /// An interpreter's or a fork's own frame, which holds a program's names.
     program: bool,
     version: AtomicU64,
 }
@@ -294,16 +293,12 @@ impl Frame {
         self.scope_open.store(false, Ordering::Release);
     }
 
-    /// Whether this frame belongs to a scope that is over. A frame still
-    /// marked open that only one closure holds has no scope running either:
-    /// a running scope holds its own frame.
     pub(crate) fn is_ended_scope(self: &Arc<Self>) -> bool {
         !self.program
             && !self.is_frozen()
             && (!self.scope_open.load(Ordering::Acquire) || Arc::strong_count(self) == 1)
     }
 
-    /// Call `f` on each value bound here; on none when a writer has the lock.
     pub(crate) fn each(&self, f: impl FnMut(&Value)) {
         if self.is_frozen() {
             if let Some(published) = self.slot().load_full() {
@@ -314,10 +309,6 @@ impl Frame {
         }
     }
 
-    /// Unbind every name. `false`, with nothing done, when a writer panicked.
-    ///
-    /// The bindings are dropped with no lock held: they own frames whose own
-    /// bindings are dropped in turn.
     pub(crate) fn drain(&self) -> bool {
         let Ok(mut bindings) = self.bindings.write() else {
             return false;
@@ -782,8 +773,6 @@ impl Env {
         closed::release_program(&self.frames[self.write_floor..])
     }
 
-    /// Unbind every name this environment owns, whatever still reaches it.
-    /// Only for a program its host is done with ([`crate::Interpreter::end`]).
     pub(crate) fn clear_own_frames(&self) {
         for frame in &self.frames[self.write_floor..] {
             frame.drain();
@@ -808,8 +797,7 @@ impl Env {
     /// macro body finishing — with every value that outlives the scope (its
     /// result, a tail call's callee, a raised error) still alive. The same
     /// exclusivity equation as [`Env::release_own_frames`] then guards each
-    /// frame, so a frame something outside still reaches is left as it is, and
-    /// is looked at again when the call that made it ends.
+    /// frame, so a frame something outside still reaches is left as it is.
     ///
     /// Innermost first because releasing an inner frame drops the closures it
     /// bound, and those may be the very handles that held an outer one.

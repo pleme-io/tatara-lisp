@@ -1,12 +1,3 @@
-//! What ending a scope costs: a small program, and loops that only call.
-//!
-//! `cargo run --release --example scope_cost` prints one line for each case
-//! and executor, the least time of nine runs. It uses only what older versions
-//! have too, so the same file measures a change before and after. An argument
-//! picks the cases whose executor and name, as `vm fib 24`, contain it, so the
-//! peak memory of the process, printed last where the system tells it, is that
-//! of one case.
-
 use std::time::Instant;
 
 use tatara_lisp_eval::{install_full_stdlib_with, read_spanned, Interpreter};

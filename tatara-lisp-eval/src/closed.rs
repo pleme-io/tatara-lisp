@@ -1,34 +1,3 @@
-//! Frees a scope that ended, when nothing outside it can reach it.
-//!
-//! A scope and the closures it binds hold each other: the frame owns the
-//! closure, the closure owns an environment, that environment owns the frame.
-//! Reference counts alone never free such a group. This module holds the one
-//! proof both executors use, and the list of scopes to look at again.
-//!
-//! # The proof
-//!
-//! Take the scope and everything reached from it. For each thing in that
-//! group, compare how many handles to it exist with how many were found inside
-//! the group. A thing with more handles than were found has a holder outside,
-//! so it is live, and so is everything it reaches. The scope is freed only
-//! when it is not live. A returned closure, one in a host's table, one a
-//! running call uses: each is a handle the walk does not find.
-//!
-//! What the walk cannot see, it does not count: a host value of an unknown
-//! type, a lock another holder has, a list or map that shares nodes with
-//! another one, a scope that is still open. Each of these leaves a handle
-//! unexplained, which keeps the scope. An error of the walk keeps memory and
-//! never takes a name from a closure that still runs.
-//!
-//! # Looking again
-//!
-//! A scope often ends while one of its closures is still in use: it is an
-//! argument of the last call, or the result. The proof fails then, rightly, and
-//! only what the scope alone owns is read to find that out.
-//! Such a scope goes on a list of this thread, and is looked at again when the
-//! call that made it ends, when the list has grown to twice what the last look
-//! left, and when its interpreter dies.
-
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -43,37 +12,20 @@ type Slot = Mutex<Value>;
 type Host = Arc<dyn Any + Send + Sync>;
 type At = *const ();
 
-/// How deep the walk goes through values with one owner before it notes one
-/// down and comes back to it, so a deep value cannot exhaust the stack.
 const DEPTH: usize = 64;
 
-/// Up to this many things are found by a scan, more by a hash map.
 const FEW: usize = 16;
 
-/// How many values the first look at an ended scope may visit past the scope's
-/// own contents. Each look that fails doubles it, so a function that lives on
-/// and reaches much costs a call little, and a larger dead group is freed after
-/// a few looks.
 const FIRST_STEPS: usize = 32;
 
-/// The most it grows to while a program runs. A dead scope whose group is
-/// larger waits for the end of its interpreter.
 const STEPS: usize = 256;
 
-/// The same for each scope an interpreter left, when it dies.
 const LAST_STEPS: usize = 4096;
 
-/// How many of the scopes a call left are looked at together when it ends. When
-/// all of them are gone, the ones before them are next.
 const NEAR: usize = 2;
 
-/// The shortest list that is looked at as a whole.
 const MANY: usize = 64;
 
-/// One value a program can replace, which the proof can see into.
-///
-/// A host that keeps a value for a program in a type of its own hides it from
-/// the proof, and a closure in it keeps its whole program. This type does not.
 #[derive(Debug)]
 pub struct ValueCell(Slot);
 
@@ -83,13 +35,11 @@ impl ValueCell {
         Self(Mutex::new(value))
     }
 
-    /// The value held now; nil when a holder panicked.
     #[must_use]
     pub fn get(&self) -> Value {
         self.0.lock().map_or(Value::Nil, |held| held.clone())
     }
 
-    /// Hold `value`, and drop what was held after the lock is let go of.
     pub fn put(&self, value: Value) {
         let old = match self.0.lock() {
             Ok(mut held) => std::mem::replace(&mut *held, value),
@@ -145,15 +95,11 @@ impl Node {
 
 struct Seen {
     at: At,
-    /// Kept by the walk itself, so each thing has one handle more than the
-    /// program gave it.
     node: Node,
     found: usize,
     out: (usize, usize),
 }
 
-/// The handles the caller has itself, to the scope and to others that end
-/// with it.
 type Held = [(At, usize)];
 
 struct Walk<'a> {
@@ -170,7 +116,6 @@ fn one_owner<T: ?Sized>(arc: &Arc<T>, depth: usize) -> bool {
 }
 
 impl<'a> Walk<'a> {
-    /// Whether nothing but `held` and the group itself reaches `root`.
     fn closed(root: Node, held: &'a Held, limit: usize) -> bool {
         let mut walk = Walk {
             held,
@@ -182,8 +127,6 @@ impl<'a> Walk<'a> {
         };
         walk.note(root);
         walk.open(0);
-        // Every handle is already found in what the scope alone owns, so no
-        // other thing can change the answer. This is the usual case.
         if walk.explained(0) {
             return true;
         }
@@ -266,7 +209,6 @@ impl<'a> Walk<'a> {
         self.edges.push(i);
     }
 
-    /// Find every handle `seen[i]` holds.
     fn open(&mut self, i: usize) {
         let from = self.edges.len();
         let node = self.seen[i].node.clone();
@@ -283,8 +225,6 @@ impl<'a> Walk<'a> {
         self.seen[i].out = (from, self.edges.len());
     }
 
-    /// Find the handles in `v`. A thing with one owner is reached on one path
-    /// only, so it is read in place; any other is noted and opened once.
     fn value(&mut self, v: &Value, depth: usize) {
         if self.steps == 0 {
             return;
@@ -326,9 +266,6 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// The scopes an environment holds. A program's own frame is not opened,
-    /// except when it is the one asked about: every closure holds it, and it
-    /// holds the whole program.
     fn env(&mut self, env: &Env) {
         for frame in env.frames() {
             if at(frame) == self.root || frame.is_ended_scope() {
@@ -337,8 +274,6 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Two lists built one from the other share nodes, so an element can be
-    /// reached from both while its own count is one.
     fn list(&mut self, list: &List, depth: usize) {
         if list.sole() {
             for v in list {
@@ -413,7 +348,6 @@ fn holds(frames: &[Arc<Frame>]) -> Vec<(At, usize)> {
     frames.iter().map(|f| (at(f), 1)).collect()
 }
 
-/// Free `frame`, which the caller holds once, if nothing else reaches it.
 pub(crate) fn release_scope(frame: &Arc<Frame>) -> bool {
     if Arc::strong_count(frame) == 1 {
         return frame.drain();
@@ -421,9 +355,6 @@ pub(crate) fn release_scope(frame: &Arc<Frame>) -> bool {
     release_frame(frame, &[(at(frame), 1)], 0)
 }
 
-/// End the scopes `ending`, held by the caller's environment, innermost first.
-/// One that is still reached is noted, to be looked at again. Returns how many
-/// were freed.
 pub(crate) fn end_scopes(ending: &[Arc<Frame>]) -> usize {
     let mut released = 0;
     for frame in ending.iter().rev() {
@@ -442,14 +373,12 @@ pub(crate) fn end_scopes(ending: &[Arc<Frame>]) -> usize {
     released
 }
 
-/// Free the frames `own` of an interpreter that dies. Returns how many.
 pub(crate) fn release_program(own: &[Arc<Frame>]) -> usize {
     own.iter()
         .filter(|frame| release_frame(frame, &holds(own), usize::MAX))
         .count()
 }
 
-/// End a compiled frame's `slots`, the locals its closures captured.
 pub(crate) fn end_slots<'a>(slots: impl Iterator<Item = &'a Arc<Slot>> + Clone) {
     for slot in slots.clone() {
         if Arc::strong_count(slot) == 1 || !holds_more(slot) {
@@ -476,15 +405,12 @@ fn holds_more(slot: &Slot) -> bool {
     })
 }
 
-/// A scope that ended while something still reached it. Weak, so that being
-/// on the list is not a reason to stay.
 enum Ended {
     Scope(Weak<Frame>),
     Slot(Weak<Slot>),
 }
 
 impl Ended {
-    /// `None` when it is gone already, else whether it was freed now.
     fn look(&self, limit: usize) -> Option<bool> {
         match self {
             Self::Scope(weak) => {
@@ -507,10 +433,8 @@ struct Entry {
 
 thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(1) };
-    /// The number of the last scope on the list, 0 when the list is empty.
     static LAST: Cell<u64> = const { Cell::new(0) };
     static LOOK_AT: Cell<usize> = const { Cell::new(MANY) };
-    /// Numbered in the order the scopes ended.
     static ENDED: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -529,14 +453,11 @@ fn keep(ended: Ended) {
     }
 }
 
-/// The number the next scope to end gets: what [`settle`] and [`settle_all`]
-/// take, to look only at the scopes that ended since.
 #[inline]
 pub(crate) fn mark() -> u64 {
     NEXT.get()
 }
 
-/// Look again at what a call left behind, now that it ends.
 #[inline]
 pub(crate) fn settle(from: u64) {
     if LAST.get() < from {
@@ -546,9 +467,6 @@ pub(crate) fn settle(from: u64) {
     settle_many();
 }
 
-/// Look at the whole list when it is twice as long as the last look left it,
-/// so a loop that never returns holds no more than it would hold anyway, and
-/// each scope pays for a fixed number of looks.
 #[inline]
 pub(crate) fn settle_many() {
     if LAST.get() == 0 {
@@ -561,15 +479,12 @@ pub(crate) fn settle_many() {
     }
 }
 
-/// Look again at every scope that ended since `from`.
 pub(crate) fn settle_all(from: u64) {
     if LAST.get() >= from {
         look(from, usize::MAX, LAST_STEPS);
     }
 }
 
-/// Look at the last `most` scopes that ended since `from`, each with its own
-/// steps and at least `least`. Returns whether none of them is left.
 fn look(from: u64, most: usize, least: usize) -> bool {
     let taken = ENDED.try_with(|list| {
         let mut list = list.borrow_mut();
@@ -580,9 +495,6 @@ fn look(from: u64, most: usize, least: usize) -> bool {
     let Ok(mut taken) = taken else {
         return false;
     };
-    // Newest first: a scope that ended later is the one that can hold an
-    // earlier one. A second pass takes what the first one let go of. The list
-    // is not borrowed here, since freeing a value can end more scopes.
     for _ in 0..2 {
         let mut freed = false;
         let mut left = Vec::new();
@@ -621,7 +533,6 @@ mod tests {
     use crate::{install_full_stdlib_with, read_spanned, Interpreter};
 
     thread_local! {
-        /// How many values every walk on this thread visited.
         pub(super) static VISITED: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -672,7 +583,6 @@ mod tests {
                 )
             })
         };
-        // Dropping a chain of functions takes a stack as deep as the chain.
         let steps = std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(count)

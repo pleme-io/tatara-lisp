@@ -77,8 +77,6 @@ pub struct Interpreter<H> {
     /// Run when this interpreter is dropped, before its frames are released
     /// ([`Self::on_release`]). Never inherited by a fork.
     release_hooks: Vec<Box<dyn Fn() + Send + Sync>>,
-    /// The scopes that ended since this interpreter began are looked at once
-    /// more when it dies.
     began: u64,
 }
 
@@ -183,19 +181,6 @@ impl<H: 'static> Interpreter<H> {
         }
     }
 
-    /// End this program: unbind every name it defined, whatever still holds
-    /// it, then drop the interpreter.
-    ///
-    /// Dropping an interpreter frees only what it can prove nothing reaches,
-    /// and a closure in a host value it cannot see into keeps the whole
-    /// program. A host that is done with a program and everything it answered
-    /// says so here.
-    ///
-    /// **Every value of this program stops working**: a closure it returned
-    /// no longer finds the program's names, and neither does a fork of it that
-    /// still lives. Call it after the answer is text or data, and after every
-    /// fork is gone. What the interpreter itself was forked from is not
-    /// touched.
     pub fn end(self) {
         crate::closed::settle_all(self.began);
         self.globals.clear_own_frames();

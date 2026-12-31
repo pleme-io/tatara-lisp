@@ -1,13 +1,3 @@
-//! A scope that ended is freed, whatever its functions were put in, and never
-//! while one of them can still run.
-//!
-//! The probe is `(sentinel)`, a value that counts its own drop: it is freed
-//! exactly when the scope that binds it is. So these tests count live scopes
-//! and never the memory of a process.
-//!
-//! Each shape runs on both executors: the tree walker (`eval_program`) and the
-//! bytecode VM (`eval_program_vm`).
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -25,7 +15,6 @@ impl Drop for Sentinel {
     }
 }
 
-/// A host's container the evaluator knows nothing of.
 struct Opaque(#[allow(dead_code)] Value);
 
 #[derive(Clone, Copy, Debug)]
@@ -133,8 +122,6 @@ impl Program {
 const HELPERS: &str = "(define (each-of xs f) (map f xs)) \
                        (define (hand-on xs f) (each-of xs (lambda (x) (f x))))";
 
-/// Functions `(step)` that make one scope, with a sentinel in it, and keep
-/// nothing of it.
 const SHAPES: &[(&str, &str)] = &[
     (
         "a lambda handed to the last call, beside a local function",
@@ -225,8 +212,6 @@ fn a_scope_is_freed_when_its_call_ends_whatever_holds_its_functions() {
     assert!(kept.is_empty(), "\n{}", kept.join("\n"));
 }
 
-/// A loop that never returns to its caller cannot look when a call ends, so it
-/// looks as it goes: what it holds is bounded and does not grow.
 #[test]
 fn a_loop_of_last_calls_holds_a_bounded_number_of_dead_scopes() {
     for on in BOTH {
@@ -248,7 +233,6 @@ fn a_loop_of_last_calls_holds_a_bounded_number_of_dead_scopes() {
     }
 }
 
-/// Each shape again, held by a name of the program and not by a call.
 const HELD: &[(&str, &str)] = &[
     (
         "a map of functions",
@@ -312,15 +296,10 @@ fn a_program_that_failed_is_freed_too() {
     }
 }
 
-// ── what must keep working ─────────────────────────────────────────────────
-
-/// Ends enough other scopes that every kept one is looked at many times.
 const CHURN: &str = "(define (noise) (define own (lambda (x) (+ x 1))) (lambda (x) (own x))) \
                      (define (churn n) (if (= n 0) 0 (begin ((noise) 1) (churn (- n 1))))) \
                      (churn 500)";
 
-/// A program that keeps a function past the end of its scope, an expression
-/// that runs it after much else ended, and its answer.
 const LIVE: &[(&str, &str, &str, &str)] = &[
     (
         "a function returned",
@@ -436,7 +415,6 @@ const LIVE: &[(&str, &str, &str, &str)] = &[
 fn a_function_that_outlives_its_scope_still_finds_its_names() {
     for on in BOTH {
         for (name, define, ask, answer) in LIVE {
-            // The VM gives `delay` the program's names and not the scope's.
             if matches!(on, On::Vm) && define.contains("(delay ") {
                 continue;
             }
@@ -501,8 +479,6 @@ fn a_fork_still_reads_the_names_of_a_dropped_parent() {
         assert_eq!(child.run("((hash-map-get table :go) 1)"), "11", "{on:?}");
     }
 }
-
-// ── a program its host is done with ────────────────────────────────────────
 
 const HIDDEN: &str = "(define s (sentinel)) (define (all x) (+ x 1)) \
                       (define kept (opaque (lambda (x) (all x))))";

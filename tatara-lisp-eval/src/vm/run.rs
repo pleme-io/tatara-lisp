@@ -365,15 +365,12 @@ struct Frame {
     local_cells: Cells,
     /// Active error handlers on this frame, innermost last.
     handlers: Vec<HandlerRecord>,
-    /// The scopes that ended since this frame began, looked at again when it
-    /// goes.
     ended: u64,
 }
 
 /// A frame that goes takes its cells with it. A cell a closure captured is
 /// shared with that closure, and a `letrec` stores the closure in the cell it
-/// captures, so the two would hold each other after the frame is gone. The
-/// frame lets go of its own handles first, so that they keep no scope.
+/// captures, so the two would hold each other after the frame is gone.
 impl Drop for Frame {
     fn drop(&mut self) {
         crate::closed::end_slots(self.local_cells.values());

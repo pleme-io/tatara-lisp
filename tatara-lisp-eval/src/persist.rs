@@ -202,8 +202,6 @@ impl fmt::Debug for List {
 /// A persistent hash map (HAMT): O(1) clone, O(log n) insert, remove and
 /// lookup. Iteration order is unspecified, as it was for the `HashMap` it
 /// replaces.
-/// The second field is [`List`]'s: whether another map may share this one's
-/// tree nodes, set on both sides whenever a map is cloned, never cleared.
 #[derive(Default)]
 pub struct Map(imbl::HashMap<MapKey, Value>, std::sync::atomic::AtomicBool);
 
@@ -215,8 +213,6 @@ impl Clone for Map {
 }
 
 impl Map {
-    /// Whether no other map shares this one's tree nodes: it was never cloned
-    /// and is no clone. Then a value in it is reached through it alone.
     #[must_use]
     pub fn sole(&self) -> bool {
         !self.1.load(std::sync::atomic::Ordering::Relaxed)

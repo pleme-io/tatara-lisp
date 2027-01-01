@@ -184,6 +184,28 @@ const SHAPES: &[(&str, &str)] = &[
            (each-of (list 1) r))",
     ),
     (
+        "a function that calls a function of its own, as the last call",
+        "(define (step) (define s (sentinel)) \
+           (define f (lambda (x) (begin (define g (lambda () (+ x 1))) (g)))) (f 1))",
+    ),
+    (
+        "the same, where the inner one reads a name of the outer scope",
+        "(define (step) (define s (sentinel)) (define b (list 1 2)) \
+           (define f (lambda (x) (begin (define g (lambda () (+ x (length b)))) (g)))) (f 1))",
+    ),
+    (
+        "a function out of a map, by a name of its own, as the last call",
+        "(define (step) (define s (sentinel)) (define b (list 1 2)) \
+           (define e (hash-map :f (lambda () (length b)))) \
+           (define g (hash-map-get e :f)) (g))",
+    ),
+    (
+        "the same with a large value in the scope",
+        "(define (step) (define s (sentinel)) (define b (range 0 600)) \
+           (define e (hash-map :f (lambda () (length b)))) \
+           (define g (hash-map-get e :f)) (g))",
+    ),
+    (
         "a function returned, used and dropped",
         "(define (make) (define s (sentinel)) (define own (lambda (x) (+ x 1))) \
            (lambda (x) (own x))) \

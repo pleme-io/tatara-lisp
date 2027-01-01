@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::env::{Env, Frame};
@@ -118,6 +118,8 @@ struct Walk<'a> {
     seen: Vec<Seen>,
     index: HashMap<At, usize>,
     edges: Vec<usize>,
+    near: VecDeque<usize>,
+    wide: VecDeque<usize>,
     steps: usize,
 }
 
@@ -133,9 +135,13 @@ impl<'a> Walk<'a> {
             seen: Vec::new(),
             index: HashMap::new(),
             edges: Vec::new(),
+            near: VecDeque::new(),
+            wide: VecDeque::new(),
             steps: usize::MAX,
         };
         walk.note(root);
+        walk.near.clear();
+        walk.wide.clear();
         walk.open(0);
         if walk.explained(0) {
             return true;
@@ -144,10 +150,11 @@ impl<'a> Walk<'a> {
             return false;
         }
         walk.steps = limit;
-        let mut next = 1;
-        while next < walk.seen.len() && walk.steps > 0 {
+        while walk.steps > 0 {
+            let Some(next) = walk.near.pop_front().or_else(|| walk.wide.pop_front()) else {
+                break;
+            };
             walk.open(next);
-            next += 1;
         }
         if walk.steps == 0 {
             walk.all_that_reach_the_root_are_explained()
@@ -216,6 +223,11 @@ impl<'a> Walk<'a> {
 
     fn note(&mut self, node: Node) -> usize {
         let i = self.seen.len();
+        if matches!(node, Node::List(_) | Node::Map(_)) {
+            self.wide.push_back(i);
+        } else {
+            self.near.push_back(i);
+        }
         self.seen.push(Seen {
             at: node.at(),
             node,

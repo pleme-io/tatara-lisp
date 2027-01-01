@@ -121,7 +121,8 @@ the group and those the caller holds.
 | The limit is reached first | It is freed if the scope, and all found to lead back to it, is explained |
 
 The last row needs no more reading: a thing not read yet that holds one of them
-would leave a handle unexplained.
+would leave a handle unexplained. Functions, scopes and cells are followed
+first, lists and maps last, so a large list does not use up the limit.
 
 **What the walk does not count.** Each of these leaves a handle unexplained,
 so an error keeps memory and never takes a name from a closure that runs:

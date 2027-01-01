@@ -4,6 +4,7 @@
 use tatara_lisp_eval::{install_full_stdlib_with, read_spanned, Interpreter, Value};
 
 fn told(src: &str) -> Result<Value, String> {
+    let src = &format!("(define nil (if #f 1)) {src}");
     let mut i: Interpreter<()> = Interpreter::new();
     install_full_stdlib_with(&mut i, &mut ());
     let vm = i

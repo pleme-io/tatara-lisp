@@ -20,25 +20,87 @@
 //! in `Value` stays, because the interpreter reads a collection's uniqueness
 //! (`Value::is_unique`, the frame-release walk in `env.rs`) and an in-place
 //! update of a uniquely held version is still the cheapest update of all.
+//!
+//! **Few items are held exactly.** An RRB leaf reserves room for 64 elements
+//! and a HAMT node for 32 entries, whatever they hold, so a list of three
+//! cost 4.2 KB and a record of three fields 3.5 KB (measured 2027-01-01, on
+//! 200,000 of each). A program's values are mostly small, so up to
+//! [`FEW_ITEMS`] elements and [`FEW_ENTRIES`] entries sit in one block of
+//! their own size, which an update copies: that is no more than the one node
+//! an update of the tree copies too. `tests/few.rs` holds the bytes.
 
 use std::fmt;
 use std::ops::Index;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::value::{MapKey, Value};
 
-/// A persistent vector: O(1) clone, amortized O(1) `push_back`, O(log n)
-/// indexed read, split and concatenation.
-/// The second field records whether another list may share this one's
-/// tree nodes: set on both sides whenever a list is cloned, sliced or built
-/// from another, never cleared. A list it was never set on holds every node
-/// alone, so an element is reachable through it and no other list.
-#[derive(Default)]
-pub struct List(imbl::Vector<Value>, std::sync::atomic::AtomicBool);
+/// The most elements a list holds in one block of their own size.
+pub const FEW_ITEMS: usize = 32;
 
-impl Clone for List {
+/// The most entries a map holds in one block, searched from its start.
+pub const FEW_ENTRIES: usize = 16;
+
+/// A tree whose nodes another version may hold too. `shared` is set on both
+/// sides whenever it is cloned, sliced or built from another, never cleared:
+/// one it was never set on holds every node alone, so what is in it is
+/// reachable through it and no other version.
+#[derive(Default)]
+struct Tree<T> {
+    nodes: T,
+    shared: AtomicBool,
+}
+
+impl<T> Tree<T> {
+    fn alone(nodes: T) -> Box<Self> {
+        Box::new(Tree {
+            nodes,
+            shared: AtomicBool::new(false),
+        })
+    }
+
+    fn beside(nodes: T) -> Box<Self> {
+        Box::new(Tree {
+            nodes,
+            shared: AtomicBool::new(true),
+        })
+    }
+
+    fn share(&self) {
+        self.shared.store(true, Ordering::Relaxed);
+    }
+
+    fn sole(&self) -> bool {
+        !self.shared.load(Ordering::Relaxed)
+    }
+}
+
+impl<T: Clone> Clone for Tree<T> {
     fn clone(&self) -> Self {
-        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
-        List(self.0.clone(), std::sync::atomic::AtomicBool::new(true))
+        self.share();
+        Tree {
+            nodes: self.nodes.clone(),
+            shared: AtomicBool::new(true),
+        }
+    }
+}
+
+type Nodes = imbl::Vector<Value>;
+
+#[derive(Clone)]
+enum Items {
+    Few(Vec<Value>),
+    Many(Box<Tree<Nodes>>),
+}
+
+/// A persistent vector: O(1) clone past [`FEW_ITEMS`], amortized O(1)
+/// `push_back`, O(log n) indexed read, split and concatenation.
+#[derive(Clone)]
+pub struct List(Items);
+
+impl Default for List {
+    fn default() -> Self {
+        List(Items::Few(Vec::new()))
     }
 }
 
@@ -50,47 +112,84 @@ impl List {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        match &self.0 {
+            Items::Few(xs) => xs.len(),
+            Items::Many(t) => t.nodes.len(),
+        }
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
 
     /// Whether no other list shares this one's tree nodes: it was never
     /// cloned, sliced or built from another. What lets the release proof
-    /// count through a list only its frames hold.
+    /// count through a list only its frames hold. A list of few items has no
+    /// node to share: a copy of it holds each element by a count of its own.
     #[must_use]
     pub fn sole(&self) -> bool {
-        !self.1.load(std::sync::atomic::Ordering::Relaxed)
+        match &self.0 {
+            Items::Few(_) => true,
+            Items::Many(t) => t.sole(),
+        }
     }
 
-    pub fn iter(&self) -> imbl::vector::Iter<'_, Value, imbl::shared_ptr::DefaultSharedPtr> {
-        self.0.iter()
+    pub fn iter(&self) -> Iter<'_> {
+        match &self.0 {
+            Items::Few(xs) => Iter::Few(xs.iter()),
+            Items::Many(t) => Iter::Many(t.nodes.iter()),
+        }
     }
 
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&Value> {
-        self.0.get(index)
+        match &self.0 {
+            Items::Few(xs) => xs.get(index),
+            Items::Many(t) => t.nodes.get(index),
+        }
     }
 
     #[must_use]
     pub fn first(&self) -> Option<&Value> {
-        self.0.front()
+        match &self.0 {
+            Items::Few(xs) => xs.first(),
+            Items::Many(t) => t.nodes.front(),
+        }
     }
 
     #[must_use]
     pub fn last(&self) -> Option<&Value> {
-        self.0.back()
+        match &self.0 {
+            Items::Few(xs) => xs.last(),
+            Items::Many(t) => t.nodes.back(),
+        }
+    }
+
+    /// The tree of this list, which its few items become when there is none.
+    fn nodes(&mut self) -> &mut Nodes {
+        if let Items::Few(xs) = &mut self.0 {
+            let nodes = std::mem::take(xs).into_iter().collect();
+            self.0 = Items::Many(Tree::alone(nodes));
+        }
+        match &mut self.0 {
+            Items::Many(t) => &mut t.nodes,
+            Items::Few(_) => unreachable!("the few items became a tree"),
+        }
     }
 
     pub fn push_back(&mut self, value: Value) {
-        self.0.push_back(value);
+        match &mut self.0 {
+            Items::Few(xs) if xs.len() < FEW_ITEMS => xs.push(value),
+            _ => self.nodes().push_back(value),
+        }
     }
 
     pub fn push_front(&mut self, value: Value) {
-        self.0.push_front(value);
+        match &mut self.0 {
+            Items::Few(xs) if xs.len() < FEW_ITEMS => xs.insert(0, value),
+            _ => self.nodes().push_front(value),
+        }
     }
 
     /// Append every element of `other`, sharing its structure.
@@ -101,121 +200,234 @@ impl List {
     /// that fold at 40k elements (release): 1.48 s concatenating every
     /// time, 0.18 s with this path.
     pub fn append(&mut self, other: List) {
-        if !other.sole() {
-            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.is_empty() {
+            *self = other;
+            return;
         }
-        if self.0.is_empty() {
-            self.0 = other.0;
-        } else if other.0.len() <= 32 {
-            self.0.extend(other.0);
-        } else {
-            self.0.append(other.0);
+        match other.0 {
+            Items::Few(xs) => self.extend(xs),
+            Items::Many(t) if t.nodes.len() <= FEW_ITEMS => self.extend(t.nodes),
+            Items::Many(t) => {
+                let sole = t.sole();
+                self.nodes().append(t.nodes);
+                if let (false, Items::Many(own)) = (sole, &self.0) {
+                    own.share();
+                }
+            }
+        }
+    }
+
+    /// `count` elements from `start` on, both inside the list.
+    fn part(&self, start: usize, count: usize) -> List {
+        match &self.0 {
+            Items::Few(xs) => List(Items::Few(xs[start..start + count].to_vec())),
+            Items::Many(t) if count <= FEW_ITEMS => List(Items::Few(
+                (start..start + count).map(|i| t.nodes[i].clone()).collect(),
+            )),
+            Items::Many(t) => {
+                t.share();
+                List(Items::Many(Tree::beside(if start == 0 {
+                    t.nodes.take(count)
+                } else {
+                    t.nodes.skip(start)
+                })))
+            }
         }
     }
 
     /// The elements from `start` on, sharing structure with `self`.
     #[must_use]
     pub fn skip(&self, start: usize) -> List {
-        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
-        List(
-            self.0.skip(start.min(self.0.len())),
-            std::sync::atomic::AtomicBool::new(true),
-        )
+        let start = start.min(self.len());
+        self.part(start, self.len() - start)
     }
 
     /// The first `count` elements, sharing structure with `self`.
     #[must_use]
     pub fn take(&self, count: usize) -> List {
-        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
-        List(
-            self.0.take(count.min(self.0.len())),
-            std::sync::atomic::AtomicBool::new(true),
-        )
+        self.part(0, count.min(self.len()))
     }
 
     #[must_use]
     pub fn to_vec(&self) -> Vec<Value> {
-        self.0.iter().cloned().collect()
+        match &self.0 {
+            Items::Few(xs) => xs.clone(),
+            Items::Many(t) => t.nodes.iter().cloned().collect(),
+        }
     }
 
     /// Whether the two share one representation — the cheap identity test
     /// `eq?` answers with.
     #[must_use]
     pub fn ptr_eq(&self, other: &List) -> bool {
-        self.0.ptr_eq(&other.0)
+        match (&self.0, &other.0) {
+            (Items::Few(a), Items::Few(b)) => std::ptr::eq(a.as_slice(), b.as_slice()),
+            (Items::Many(a), Items::Many(b)) => a.nodes.ptr_eq(&b.nodes),
+            _ => false,
+        }
     }
 }
 
 impl Index<usize> for List {
     type Output = Value;
     fn index(&self, index: usize) -> &Value {
-        &self.0[index]
+        match &self.0 {
+            Items::Few(xs) => &xs[index],
+            Items::Many(t) => &t.nodes[index],
+        }
     }
 }
 
 impl From<Vec<Value>> for List {
-    fn from(v: Vec<Value>) -> Self {
-        List(
-            v.into_iter().collect(),
-            std::sync::atomic::AtomicBool::new(false),
-        )
+    fn from(mut v: Vec<Value>) -> Self {
+        if v.len() <= FEW_ITEMS {
+            v.shrink_to_fit();
+            List(Items::Few(v))
+        } else {
+            List(Items::Many(Tree::alone(v.into_iter().collect())))
+        }
     }
 }
 
 impl FromIterator<Value> for List {
     fn from_iter<I: IntoIterator<Item = Value>>(iter: I) -> Self {
-        List(
-            iter.into_iter().collect(),
-            std::sync::atomic::AtomicBool::new(false),
-        )
+        let mut rest = iter.into_iter();
+        if rest.size_hint().0 > FEW_ITEMS {
+            return List(Items::Many(Tree::alone(rest.collect())));
+        }
+        let first: Vec<Value> = rest.by_ref().take(FEW_ITEMS).collect();
+        let mut out = List::from(first);
+        out.extend(rest);
+        out
     }
 }
 
 impl Extend<Value> for List {
     fn extend<I: IntoIterator<Item = Value>>(&mut self, iter: I) {
-        self.0.extend(iter);
+        let mut rest = iter.into_iter();
+        if let Items::Few(xs) = &mut self.0 {
+            let room = FEW_ITEMS - xs.len();
+            if rest.size_hint().0 <= room {
+                xs.extend(rest.by_ref().take(room));
+            }
+        }
+        if let Some(x) = rest.next() {
+            let nodes = self.nodes();
+            nodes.push_back(x);
+            nodes.extend(rest);
+        }
     }
 }
 
+/// The elements of a list, borrowed.
+#[derive(Clone)]
+pub enum Iter<'a> {
+    Few(std::slice::Iter<'a, Value>),
+    Many(imbl::vector::Iter<'a, Value, imbl::shared_ptr::DefaultSharedPtr>),
+}
+
+/// The elements of a list that is given up.
+pub enum IntoIter {
+    Few(std::vec::IntoIter<Value>),
+    Many(imbl::vector::ConsumingIter<Value, imbl::shared_ptr::DefaultSharedPtr>),
+}
+
+macro_rules! walked {
+    ($name:ty, $item:ty $(, $a:lifetime)?) => {
+        impl$(<$a>)? Iterator for $name {
+            type Item = $item;
+            fn next(&mut self) -> Option<Self::Item> {
+                match self {
+                    Self::Few(it) => it.next(),
+                    Self::Many(it) => it.next(),
+                }
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                match self {
+                    Self::Few(it) => it.size_hint(),
+                    Self::Many(it) => it.size_hint(),
+                }
+            }
+            fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B {
+                match self {
+                    Self::Few(it) => it.fold(init, f),
+                    Self::Many(it) => it.fold(init, f),
+                }
+            }
+        }
+        impl$(<$a>)? DoubleEndedIterator for $name {
+            fn next_back(&mut self) -> Option<Self::Item> {
+                match self {
+                    Self::Few(it) => it.next_back(),
+                    Self::Many(it) => it.next_back(),
+                }
+            }
+        }
+        impl$(<$a>)? ExactSizeIterator for $name {}
+        impl$(<$a>)? std::iter::FusedIterator for $name {}
+    };
+}
+
+walked!(Iter<'a>, &'a Value, 'a);
+walked!(IntoIter, Value);
+
 impl<'a> IntoIterator for &'a List {
     type Item = &'a Value;
-    type IntoIter = imbl::vector::Iter<'a, Value, imbl::shared_ptr::DefaultSharedPtr>;
+    type IntoIter = Iter<'a>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
+        self.iter()
     }
 }
 
 impl IntoIterator for List {
     type Item = Value;
-    type IntoIter = imbl::vector::ConsumingIter<Value, imbl::shared_ptr::DefaultSharedPtr>;
+    type IntoIter = IntoIter;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        match self.0 {
+            Items::Few(xs) => IntoIter::Few(xs.into_iter()),
+            Items::Many(t) => IntoIter::Many(t.nodes.into_iter()),
+        }
     }
 }
 
 impl fmt::Debug for List {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.0.iter()).finish()
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
-/// A persistent hash map (HAMT): O(1) clone, O(log n) insert, remove and
-/// lookup. Iteration order is unspecified, as it was for the `HashMap` it
-/// replaces.
-#[derive(Default)]
-pub struct Map(imbl::HashMap<MapKey, Value>, std::sync::atomic::AtomicBool);
+type Hashed = imbl::HashMap<MapKey, Value>;
 
-impl Clone for Map {
-    fn clone(&self) -> Self {
-        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
-        Map(self.0.clone(), std::sync::atomic::AtomicBool::new(true))
+#[derive(Clone)]
+enum Entries {
+    Few(Vec<(MapKey, Value)>),
+    Many(Box<Tree<Hashed>>),
+}
+
+/// A persistent hash map: O(1) clone past [`FEW_ENTRIES`], O(log n) insert,
+/// remove and lookup. Iteration order is unspecified, as it was for the
+/// `HashMap` it replaces.
+#[derive(Clone)]
+pub struct Map(Entries);
+
+impl Default for Map {
+    fn default() -> Self {
+        Map(Entries::Few(Vec::new()))
     }
+}
+
+/// Where a key stands among few entries.
+fn place(rows: &[(MapKey, Value)], key: &MapKey) -> Option<usize> {
+    rows.iter().position(|(k, _)| k == key)
 }
 
 impl Map {
     #[must_use]
     pub fn sole(&self) -> bool {
-        !self.1.load(std::sync::atomic::Ordering::Relaxed)
+        match &self.0 {
+            Entries::Few(_) => true,
+            Entries::Many(t) => t.sole(),
+        }
     }
 
     #[must_use]
@@ -225,72 +437,155 @@ impl Map {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        match &self.0 {
+            Entries::Few(rows) => rows.len(),
+            Entries::Many(t) => t.nodes.len(),
+        }
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
 
     #[must_use]
     pub fn get(&self, key: &MapKey) -> Option<&Value> {
-        self.0.get(key)
+        match &self.0 {
+            Entries::Few(rows) => place(rows, key).map(|i| &rows[i].1),
+            Entries::Many(t) => t.nodes.get(key),
+        }
     }
 
     #[must_use]
     pub fn contains_key(&self, key: &MapKey) -> bool {
-        self.0.contains_key(key)
+        self.get(key).is_some()
     }
 
     pub fn insert(&mut self, key: MapKey, value: Value) -> Option<Value> {
-        self.0.insert(key, value)
+        if let Entries::Few(rows) = &mut self.0 {
+            if let Some(i) = place(rows, &key) {
+                return Some(std::mem::replace(&mut rows[i].1, value));
+            }
+            if rows.len() < FEW_ENTRIES {
+                rows.push((key, value));
+                return None;
+            }
+            let nodes = std::mem::take(rows).into_iter().collect();
+            self.0 = Entries::Many(Tree::alone(nodes));
+        }
+        match &mut self.0 {
+            Entries::Many(t) => t.nodes.insert(key, value),
+            Entries::Few(_) => unreachable!("the few entries became a tree"),
+        }
     }
 
     pub fn remove(&mut self, key: &MapKey) -> Option<Value> {
-        self.0.remove(key)
+        match &mut self.0 {
+            Entries::Few(rows) => place(rows, key).map(|i| rows.remove(i).1),
+            Entries::Many(t) => t.nodes.remove(key),
+        }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&MapKey, &Value)> + '_ {
-        self.0.iter()
+    pub fn iter(&self) -> MapIter<'_> {
+        match &self.0 {
+            Entries::Few(rows) => MapIter::Few(rows.iter()),
+            Entries::Many(t) => MapIter::Many(t.nodes.iter()),
+        }
     }
 
     pub fn sorted_iter(&self) -> impl Iterator<Item = (&MapKey, &Value)> + '_ {
-        let mut entries: Vec<(&MapKey, &Value)> = self.0.iter().collect();
+        let mut entries: Vec<(&MapKey, &Value)> = self.iter().collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
         entries.into_iter()
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &MapKey> + '_ {
-        self.0.keys()
+        self.iter().map(|(k, _)| k)
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Value> + '_ {
-        self.0.values()
+        self.iter().map(|(_, v)| v)
     }
 }
 
+/// The entries of a map, borrowed.
+pub enum MapIter<'a> {
+    Few(std::slice::Iter<'a, (MapKey, Value)>),
+    Many(imbl::hashmap::Iter<'a, MapKey, Value, imbl::shared_ptr::DefaultSharedPtr>),
+}
+
+impl<'a> Iterator for MapIter<'a> {
+    type Item = (&'a MapKey, &'a Value);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Few(it) => it.next().map(|(k, v)| (k, v)),
+            Self::Many(it) => it.next(),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Few(it) => it.size_hint(),
+            Self::Many(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for MapIter<'_> {}
+
+/// The entries of a map that is given up.
+pub enum MapIntoIter {
+    Few(std::vec::IntoIter<(MapKey, Value)>),
+    Many(imbl::hashmap::ConsumingIter<(MapKey, Value), imbl::shared_ptr::DefaultSharedPtr>),
+}
+
+impl Iterator for MapIntoIter {
+    type Item = (MapKey, Value);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Few(it) => it.next(),
+            Self::Many(it) => it.next(),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Few(it) => it.size_hint(),
+            Self::Many(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for MapIntoIter {}
+
 impl IntoIterator for Map {
     type Item = (MapKey, Value);
-    type IntoIter =
-        imbl::hashmap::ConsumingIter<(MapKey, Value), imbl::shared_ptr::DefaultSharedPtr>;
+    type IntoIter = MapIntoIter;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        match self.0 {
+            Entries::Few(rows) => MapIntoIter::Few(rows.into_iter()),
+            Entries::Many(t) => MapIntoIter::Many(t.nodes.into_iter()),
+        }
     }
 }
 
 impl FromIterator<(MapKey, Value)> for Map {
     fn from_iter<I: IntoIterator<Item = (MapKey, Value)>>(iter: I) -> Self {
-        Map(
-            iter.into_iter().collect(),
-            std::sync::atomic::AtomicBool::new(false),
-        )
+        let rest = iter.into_iter();
+        let mut rows = Map(Entries::Few(Vec::with_capacity(
+            rest.size_hint().0.min(FEW_ENTRIES),
+        )));
+        rows.extend(rest);
+        if let Entries::Few(held) = &mut rows.0 {
+            held.shrink_to_fit();
+        }
+        rows
     }
 }
 
 impl Extend<(MapKey, Value)> for Map {
     fn extend<I: IntoIterator<Item = (MapKey, Value)>>(&mut self, iter: I) {
-        self.0.extend(iter);
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
     }
 }
 

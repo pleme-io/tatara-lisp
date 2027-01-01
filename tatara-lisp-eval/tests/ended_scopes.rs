@@ -184,6 +184,28 @@ const SHAPES: &[(&str, &str)] = &[
            (each-of (list 1) r))",
     ),
     (
+        "a function that calls a function of its own, as the last call",
+        "(define (step) (define s (sentinel)) \
+           (define f (lambda (x) (begin (define g (lambda () (+ x 1))) (g)))) (f 1))",
+    ),
+    (
+        "the same, where the inner one reads a name of the outer scope",
+        "(define (step) (define s (sentinel)) (define b (list 1 2)) \
+           (define f (lambda (x) (begin (define g (lambda () (+ x (length b)))) (g)))) (f 1))",
+    ),
+    (
+        "a function out of a map, by a name of its own, as the last call",
+        "(define (step) (define s (sentinel)) (define b (list 1 2)) \
+           (define e (hash-map :f (lambda () (length b)))) \
+           (define g (hash-map-get e :f)) (g))",
+    ),
+    (
+        "the same with a large value in the scope",
+        "(define (step) (define s (sentinel)) (define b (range 0 600)) \
+           (define e (hash-map :f (lambda () (length b)))) \
+           (define g (hash-map-get e :f)) (g))",
+    ),
+    (
         "a function returned, used and dropped",
         "(define (make) (define s (sentinel)) (define own (lambda (x) (+ x 1))) \
            (lambda (x) (own x))) \
@@ -206,6 +228,33 @@ fn a_scope_is_freed_when_its_call_ends_whatever_holds_its_functions() {
                 kept.push(format!(
                     "{on:?}: {name}: {live} of {CALLS} scopes still live"
                 ));
+            }
+        }
+    }
+    assert!(kept.is_empty(), "\n{}", kept.join("\n"));
+}
+
+#[test]
+fn a_scope_is_freed_in_a_fork_and_when_a_function_it_was_given_makes_the_call() {
+    let mut kept = Vec::new();
+    for on in BOTH {
+        for forked in [false, true] {
+            for (name, define) in SHAPES {
+                let parent = Program::new(on);
+                let mut p = if forked { parent.fork() } else { parent };
+                p.run(HELPERS);
+                p.run(define);
+                p.run(
+                    "(define (again n f) (if (= n 0) 0 (begin (f n) (again (- n 1) f)))) \
+                     (define (one i) (step))",
+                );
+                p.run(&format!("(again {CALLS} one)"));
+                let live = CALLS - p.freed();
+                if live > 0 {
+                    kept.push(format!(
+                        "{on:?}, forked {forked}: {name}: {live} of {CALLS} scopes still live"
+                    ));
+                }
             }
         }
     }

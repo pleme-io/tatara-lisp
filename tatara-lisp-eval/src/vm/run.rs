@@ -424,7 +424,7 @@ struct Frame {
     /// made by an earlier program (a REPL line, a definition swapped in at run
     /// time) is called from a later one. The program's top level is a closure
     /// that captured nothing. `None` only while the frame is being dropped.
-    cc: Option<Arc<CompiledClosure>>,
+    cc: Code,
     func_ref: FnRef,
     /// IP within the body's ops.
     ip: usize,
@@ -437,6 +437,27 @@ struct Frame {
     /// What most frames never have, so that a call writes one cache line.
     rare: Option<Box<Rare>>,
     ended: u64,
+}
+
+/// The code a frame runs. A function that calls itself runs the closure a frame
+/// below it holds already, and names that frame: a count less for every call.
+/// The frame named is below, so it is there as long as this one is, and only
+/// the frame on top is ever given other code.
+enum Code {
+    Own(Arc<CompiledClosure>),
+    Same(usize),
+    Gone,
+}
+
+fn code(frames: &[Frame], at: usize) -> &Arc<CompiledClosure> {
+    let held = match &frames[at].cc {
+        Code::Same(below) => &frames[*below].cc,
+        own => own,
+    };
+    match held {
+        Code::Own(cc) => cc,
+        _ => unreachable!("a frame that runs holds its code"),
+    }
 }
 
 #[derive(Default)]
@@ -467,11 +488,13 @@ impl Rare {
 }
 
 impl Frame {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn of(cc: Arc<CompiledClosure>, locals_base: usize) -> Self {
         Self {
             func_ref: FnRef::Table(cc.fn_index),
             stack_base: locals_base + cc.body.locals,
-            cc: Some(cc),
+            cc: Code::Own(cc),
             ip: 0,
             locals_base,
             rare: None,
@@ -490,11 +513,6 @@ impl Frame {
         let mut frame = Self::of(Arc::new(whole), 0);
         frame.func_ref = FnRef::Top;
         frame
-    }
-
-    #[inline]
-    fn code(&self) -> &Arc<CompiledClosure> {
-        self.cc.as_ref().expect("a frame that runs holds its code")
     }
 
     #[inline]
@@ -533,7 +551,7 @@ impl Frame {
 impl Drop for Frame {
     fn drop(&mut self) {
         self.end_cells();
-        self.cc = None;
+        self.cc = Code::Gone;
         crate::closed::settle(self.ended);
     }
 }
@@ -653,16 +671,16 @@ impl Vm {
         dimension: crate::error::BudgetDimension,
         limit: usize,
     ) -> VmError {
-        let at = self
-            .frames
-            .last()
-            .and_then(|f| f.code().body.spans.get(f.ip).copied())
+        let bodies = || {
+            (0..self.frames.len())
+                .rev()
+                .map(|at| &code(&self.frames, at).body)
+        };
+        let at = bodies()
+            .zip(self.frames.last())
+            .find_map(|(body, f)| body.spans.get(f.ip).copied())
             .unwrap_or_else(Span::synthetic);
-        let function = self
-            .frames
-            .iter()
-            .rev()
-            .find_map(|f| f.code().body.name.clone());
+        let function = bodies().find_map(|body| body.name.clone());
         VmError::BudgetExhausted {
             what,
             limit,
@@ -838,7 +856,7 @@ impl Vm {
             let (op, span);
             {
                 let f = &self.frames[frame_idx];
-                let body = &f.code().body;
+                let body = &code(&self.frames, frame_idx).body;
                 if f.ip >= body.ops.len() {
                     // Implicit Halt — should never happen with a
                     // well-compiled chunk; defensive abort.
@@ -858,7 +876,7 @@ impl Vm {
                 Op::False => self.stack.push(Value::Bool(false)),
                 Op::Int(n) => self.stack.push(Value::Int(n)),
                 Op::Const(idx) => {
-                    let v = self.frames[frame_idx].code().chunk.consts.get(idx).clone();
+                    let v = code(&self.frames, frame_idx).chunk.consts.get(idx).clone();
                     self.stack.push(v);
                 }
 
@@ -905,9 +923,7 @@ impl Vm {
                 }
 
                 Op::LoadCaptured(idx) => {
-                    let f = &self.frames[frame_idx];
-                    let cell = f
-                        .code()
+                    let cell = code(&self.frames, frame_idx)
                         .captures
                         .get(idx)
                         .cloned()
@@ -917,9 +933,7 @@ impl Vm {
                 }
                 Op::StoreCaptured(idx) => {
                     let v = self.stack.pop().ok_or(VmError::Underflow { ip: 0 })?;
-                    let f = &self.frames[frame_idx];
-                    let cell = f
-                        .code()
+                    let cell = code(&self.frames, frame_idx)
                         .captures
                         .get(idx)
                         .cloned()
@@ -932,8 +946,7 @@ impl Vm {
                     self.stack.push(v);
                 }
                 Op::StoreGlobal(name_idx) => {
-                    let name = self.frames[frame_idx]
-                        .code()
+                    let name = code(&self.frames, frame_idx)
                         .chunk
                         .names
                         .get(name_idx)
@@ -962,7 +975,7 @@ impl Vm {
                 }
 
                 Op::MakeClosure(fn_idx) => {
-                    let body = Arc::clone(&self.frames[frame_idx].code().chunk.fn_table[fn_idx]);
+                    let body = Arc::clone(&code(&self.frames, frame_idx).chunk.fn_table[fn_idx]);
                     // Build the captures array for the new closure.
                     // For each capture descriptor: pull the cell
                     // from the appropriate slot in the CURRENT frame.
@@ -996,8 +1009,7 @@ impl Vm {
                                     cell
                                 }
                             }
-                            CaptureSource::Captured(cap_idx) => self.frames[frame_idx]
-                                .code()
+                            CaptureSource::Captured(cap_idx) => code(&self.frames, frame_idx)
                                 .captures
                                 .get(*cap_idx)
                                 .cloned()
@@ -1008,7 +1020,7 @@ impl Vm {
                     let compiled = CompiledClosure {
                         body,
                         captures: closure_captures,
-                        chunk: Arc::clone(&self.frames[frame_idx].code().chunk),
+                        chunk: Arc::clone(&code(&self.frames, frame_idx).chunk),
                         globals: self.frames[frame_idx]
                             .scope()
                             .unwrap_or_else(|| interp.globals())
@@ -1064,21 +1076,18 @@ impl Vm {
 
                 Op::EvalSexp(idx) => {
                     // Tree-walker fallback. The const pool entry is
-                    // a `Value::Sexp(Sexp, Span)` (set up by the
+                    // a `Value::Sexp` (set up by the
                     // compiler's emit_eval_sexp). Lift back to a
                     // Spanned and call into the host interpreter.
-                    let v = self.frames[frame_idx].code().chunk.consts.get(idx).clone();
-                    let (sexp, sp) = match v {
-                        Value::Sexp(s, sp) => (s, sp),
-                        _ => {
-                            return Err(VmError::Eval(crate::error::EvalError::native_fn(
-                                Arc::<str>::from("vm:eval-sexp"),
-                                "expected a Sexp constant in EvalSexp",
-                                span,
-                            )));
-                        }
+                    let constant = code(&self.frames, frame_idx).chunk.consts.get(idx);
+                    let Some((form, sp)) = constant.as_sexp() else {
+                        return Err(VmError::Eval(crate::error::EvalError::native_fn(
+                            Arc::<str>::from("vm:eval-sexp"),
+                            "expected a Sexp constant in EvalSexp",
+                            span,
+                        )));
                     };
-                    let spanned = tatara_lisp::Spanned::from_sexp_at(&sexp, sp);
+                    let spanned = tatara_lisp::Spanned::from_sexp_at(form, sp);
                     let result = interp.eval_sexp(&spanned, host)?;
                     self.stack.push(result);
                 }
@@ -1207,7 +1216,7 @@ impl Vm {
         span: Span,
     ) -> Result<Value, VmError> {
         let frame = &self.frames[frame_idx];
-        let chunk = &frame.code().chunk;
+        let chunk = &code(&self.frames, frame_idx).chunk;
         let env = frame.scope().unwrap_or_else(|| interp.globals());
         let key = (Arc::as_ptr(chunk) as usize, name_idx);
         let stamp = env.stamp();
@@ -1453,7 +1462,7 @@ impl Vm {
             f.stack_base = f.locals_base + body.locals;
             f.end_cells();
             f.rare = Rare::of(scope, Cells::default(), Vec::new());
-            f.cc = Some(cc);
+            f.cc = Code::Own(cc);
             crate::closed::settle_many();
         } else {
             let mut frame = Frame::of(cc, base);

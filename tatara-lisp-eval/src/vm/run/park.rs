@@ -282,8 +282,8 @@ impl Vm {
             });
         }
         let mut frames = Vec::with_capacity(self.frames.len());
-        for (index, frame) in self.frames.iter().enumerate() {
-            frames.push(encoder.frame(index, frame)?);
+        for index in 0..self.frames.len() {
+            frames.push(encoder.frame(index, &self.frames)?);
         }
         Ok(Parked {
             chunk: encoder.fingerprint,
@@ -497,14 +497,14 @@ impl Encoder<'_> {
         })
     }
 
-    fn frame(&mut self, index: usize, frame: &Frame) -> Result<ParkedFrame, ParkError> {
-        if !self.owns(&frame.code().chunk) {
+    fn frame(&mut self, index: usize, frames: &[Frame]) -> Result<ParkedFrame, ParkError> {
+        let (frame, code) = (&frames[index], super::code(frames, index));
+        if !self.owns(&code.chunk) {
             return Err(ParkError::OtherChunk {
                 what: "a frame",
                 at: format!("frame {index}"),
             });
         }
-        let code = frame.code();
         let mut captures = Vec::with_capacity(code.captures.len());
         for ((name, _), cell) in code.body.captures.iter().zip(&code.captures) {
             captures.push(self.cell(cell, &|| format!("capture `{name}` of frame {index}"))?);
@@ -628,7 +628,7 @@ impl<H: 'static> Decoder<'_, H> {
                 data: self.pairs(data)?,
             })),
             ParkedValue::Sexp { form, start, end } => {
-                Value::Sexp(form.clone(), Span::new(*start, *end))
+                Value::sexp(form.clone(), Span::new(*start, *end))
             }
             ParkedValue::Native(name) => {
                 let entry = self
@@ -693,7 +693,7 @@ impl<H: 'static> Decoder<'_, H> {
             .collect();
         Ok(Frame {
             func_ref: frame.func,
-            cc: Some(Arc::new(CompiledClosure {
+            cc: super::Code::Own(Arc::new(CompiledClosure {
                 fn_index: match frame.func {
                     FnRef::Top => 0,
                     FnRef::Table(i) => i,

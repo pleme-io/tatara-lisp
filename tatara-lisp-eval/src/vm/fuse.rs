@@ -12,6 +12,7 @@
 
 use super::chunk::{Chunk, CompiledFn};
 use super::op::{Arith, Op};
+use super::run::CompiledClosure;
 use crate::value::Value;
 
 pub(crate) const MOST_ARGS: usize = 6;
@@ -20,43 +21,130 @@ pub(crate) const MOST_HELD: usize = 8;
 
 const FAR: usize = 256;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Num {
-    I(i64),
-    F(f64),
-    B(bool),
+/// Push what `make` gives with the room made first, so it is written where it
+/// stays. `Vec::push` takes a finished value and may have to grow, so that value
+/// is built beside the vector and copied in: its fields are written one by one
+/// and read back as blocks, which stalls the processor on every push.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) fn push<T>(to: &mut Vec<T>, make: impl FnOnce() -> T) {
+    to.extend(std::iter::once_with(make));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    I,
+    F,
+    B,
+}
+
+/// An integer, a float or a boolean as its kind and its bits, so that one
+/// travels in two registers. An enum over the three is passed in memory, where
+/// its kind and its payload are written apart and read back as one, and the
+/// processor waits for both writes every time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Num {
+    pub(crate) kind: Kind,
+    bits: u64,
 }
 
 impl Num {
     #[inline]
+    pub(crate) const fn int(n: i64) -> Self {
+        Self {
+            kind: Kind::I,
+            bits: n.cast_unsigned(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn float(x: f64) -> Self {
+        Self {
+            kind: Kind::F,
+            bits: x.to_bits(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn truth(b: bool) -> Self {
+        Self {
+            kind: Kind::B,
+            bits: b as u64,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn as_int(self) -> i64 {
+        self.bits.cast_signed()
+    }
+
+    #[inline]
+    pub(crate) const fn as_float(self) -> f64 {
+        f64::from_bits(self.bits)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn of(v: &Value) -> Option<Self> {
         match v {
-            Value::Int(n) => Some(Self::I(*n)),
-            Value::Float(x) => Some(Self::F(*x)),
-            Value::Bool(b) => Some(Self::B(*b)),
+            Value::Int(n) => Some(Self::int(*n)),
+            Value::Float(x) => Some(Self::float(*x)),
+            Value::Bool(b) => Some(Self::truth(*b)),
             _ => None,
         }
     }
 
     #[inline]
     pub(crate) fn value(self) -> Value {
-        match self {
-            Self::I(n) => Value::Int(n),
-            Self::F(x) => Value::Float(x),
-            Self::B(b) => Value::Bool(b),
+        match self.kind {
+            Kind::I => Value::Int(self.as_int()),
+            Kind::F => Value::Float(self.as_float()),
+            Kind::B => Value::Bool(self.bits != 0),
+        }
+    }
+
+    /// Push this, each kind by its own write, so the value is made where it
+    /// stays and never copied there.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn push_on(self, stack: &mut Vec<Value>) {
+        match self.kind {
+            Kind::I => push(stack, || Value::Int(self.as_int())),
+            Kind::F => push(stack, || Value::Float(self.as_float())),
+            Kind::B => push(stack, || Value::Bool(self.bits != 0)),
+        }
+    }
+
+    /// Put this in `slot`, as [`Self::push_on`] pushes it.
+    #[inline]
+    pub(crate) fn put(self, slot: &mut Value) {
+        match (self.kind, &mut *slot) {
+            (Kind::I, Value::Int(n)) => *n = self.as_int(),
+            (Kind::F, Value::Float(x)) => *x = self.as_float(),
+            (Kind::I, _) => *slot = Value::Int(self.as_int()),
+            (Kind::F, _) => *slot = Value::Float(self.as_float()),
+            (Kind::B, _) => *slot = Value::Bool(self.bits != 0),
         }
     }
 
     #[inline]
-    pub(crate) fn truthy(self) -> bool {
-        !matches!(self, Self::B(false))
+    pub(crate) const fn truthy(self) -> bool {
+        !matches!(self.kind, Kind::B) || self.bits != 0
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Leaf {
     Local(u32),
+    Captured(u32),
     Just(Num),
+}
+
+/// Where a call finds the function it calls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Callee {
+    Global(u32),
+    Local(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,7 +179,7 @@ pub(crate) enum Group {
     },
     Answer(Sum),
     Invoke {
-        name: u32,
+        callee: Callee,
         args: u32,
         count: u8,
         needs: u16,
@@ -131,9 +219,10 @@ pub(crate) const fn bit(kind: Arith) -> u16 {
 fn leaf(op: &Op, chunk: &Chunk) -> Option<Leaf> {
     Some(match op {
         Op::LoadLocal(i) => Leaf::Local(u32::try_from(*i).ok()?),
-        Op::Int(n) => Leaf::Just(Num::I(*n)),
-        Op::True => Leaf::Just(Num::B(true)),
-        Op::False => Leaf::Just(Num::B(false)),
+        Op::LoadCaptured(i) => Leaf::Captured(u32::try_from(*i).ok()?),
+        Op::Int(n) => Leaf::Just(Num::int(*n)),
+        Op::True => Leaf::Just(Num::truth(true)),
+        Op::False => Leaf::Just(Num::truth(false)),
         Op::Const(i) => Leaf::Just(Num::of(chunk.consts.values.get(*i)?)?),
         _ => return None,
     })
@@ -212,8 +301,10 @@ impl Build {
     }
 
     fn invoked(&mut self, ops: &[Op], chunk: &Chunk, at: usize) -> Option<(Group, usize)> {
-        let Op::LoadGlobal(name) = ops.get(at)? else {
-            return None;
+        let callee = match ops.get(at)? {
+            Op::LoadGlobal(name) => Callee::Global(u32::try_from(*name).ok()?),
+            Op::LoadLocal(i) => Callee::Local(u32::try_from(*i).ok()?),
+            _ => return None,
         };
         let mut reads = Vec::new();
         let mut next = at + 1;
@@ -237,7 +328,7 @@ impl Build {
         }
         Some((
             Group::Invoke {
-                name: u32::try_from(*name).ok()?,
+                callee,
                 args,
                 count: u8::try_from(reads.len()).ok()?,
                 needs,
@@ -304,35 +395,51 @@ pub(crate) fn fuse(f: &CompiledFn, chunk: &Chunk) -> Fused {
     }
 }
 
-#[inline]
-fn read(stack: &[Value], base: usize, leaf: Leaf) -> Option<Num> {
-    match leaf {
-        Leaf::Just(n) => Some(n),
-        Leaf::Local(i) => Num::of(stack.get(base + i as usize)?),
-    }
+/// The running frame, as an expression reads it.
+#[derive(Clone, Copy)]
+pub(crate) struct Here<'a> {
+    pub(crate) code: &'a CompiledClosure,
+    pub(crate) base: usize,
 }
 
-impl Fused {
-    /// What `expr` comes to over the locals at `base`, or `None` when the plain
-    /// instructions must say.
+impl Here<'_> {
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    pub(crate) fn sum(&self, expr: Expr, stack: &[Value], base: usize) -> Option<Num> {
-        match expr {
-            Expr::One(one) => read(stack, base, one),
-            Expr::Two(kind, a, b) => kind.nums(read(stack, base, a)?, read(stack, base, b)?),
-            Expr::Many { from, to } => self.walk(from, to, stack, base),
+    fn read(self, stack: &[Value], leaf: Leaf) -> Option<Num> {
+        match leaf {
+            Leaf::Just(n) => Some(n),
+            Leaf::Local(i) => Num::of(stack.get(self.base + i as usize)?),
+            Leaf::Captured(i) => self.captured(i as usize),
         }
     }
 
     #[inline(never)]
-    fn walk(&self, from: u32, to: u32, stack: &[Value], base: usize) -> Option<Num> {
-        let mut held = [Num::I(0); MOST_HELD + 2];
+    fn captured(self, i: usize) -> Option<Num> {
+        Num::of(&*self.code.captures.get(i)?.lock().ok()?)
+    }
+}
+
+impl Fused {
+    /// What `expr` comes to in `here`, or `None` when the plain instructions
+    /// must say.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn sum(&self, expr: Expr, stack: &[Value], here: Here<'_>) -> Option<Num> {
+        match expr {
+            Expr::One(one) => here.read(stack, one),
+            Expr::Two(kind, a, b) => kind.nums(here.read(stack, a)?, here.read(stack, b)?),
+            Expr::Many { from, to } => self.walk(from, to, stack, here),
+        }
+    }
+
+    #[inline(never)]
+    fn walk(&self, from: u32, to: u32, stack: &[Value], here: Here<'_>) -> Option<Num> {
+        let mut held = [Num::int(0); MOST_HELD + 2];
         let mut n = 0;
         for step in self.steps.get(from as usize..to as usize)? {
             match *step {
                 Step::Take(one) => {
-                    *held.get_mut(n)? = read(stack, base, one)?;
+                    *held.get_mut(n)? = here.read(stack, one)?;
                     n += 1;
                 }
                 Step::Apply(kind) => {
@@ -344,6 +451,28 @@ impl Fused {
             }
         }
         (n == 1).then_some(held[0])
+    }
+
+    /// Push what each of `exprs` comes to, or push nothing. A local passed on
+    /// as it is may hold anything.
+    pub(crate) fn gather(&self, exprs: &[Expr], stack: &mut Vec<Value>, here: Here<'_>) -> bool {
+        let from = stack.len();
+        for expr in exprs {
+            if let Some(n) = self.sum(*expr, stack, here) {
+                n.push_on(stack);
+                continue;
+            }
+            let passed = match expr {
+                Expr::One(Leaf::Local(i)) => stack.get(here.base + *i as usize).cloned(),
+                _ => None,
+            };
+            let Some(v) = passed else {
+                stack.truncate(from);
+                return false;
+            };
+            push(stack, || v);
+        }
+        true
     }
 }
 

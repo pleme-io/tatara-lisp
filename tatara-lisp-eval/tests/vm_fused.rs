@@ -27,7 +27,7 @@ fn agree(src: &str) -> String {
     agree_under(src, Budget::tree_walker_default())
 }
 
-const PROGRAMS: [&str; 12] = [
+const PROGRAMS: [&str; 21] = [
     "(define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) (fib 15)",
     "(define (walk i acc) (if (= i 0) acc (walk (- i 1) (+ acc (* i 2))))) (walk 500 0)",
     "(define (f a b) (/ a b)) (list (f 6 3) (f 7 2) (f 1.5 0.5))",
@@ -40,6 +40,15 @@ const PROGRAMS: [&str; 12] = [
     "(define (even n) (if (= n 0) #t (odd (- n 1)))) (define (odd n) (if (= n 0) #f (even (- n 1)))) (even 101)",
     "(define (f n) (let ((g (lambda (x) (+ x n)))) (g (* n 2)))) (f 5)",
     "(define (f a) (- a)) (define (g a b c) (+ a b c)) (+ (f 3) (g 1 2 3))",
+    "(define (each f i) (if (= i 0) 0 (begin (f i) (each f (- i 1))))) (let ((k 3)) (each (lambda (x) (* x k)) 9))",
+    "(define (turn a b n) (if (= n 0) (list a b) (turn b a (- n 1)))) (list (turn '(1) \"two\" 7) (turn 1 2 7))",
+    "(define (depth xs n) (if (= n 0) (length xs) (+ 1 (depth xs (- n 1))))) (depth '(1 2 3) 9)",
+    "(define (wide a b c d) (if (= a 0) (list b c d) (thin (- a 1) b))) (define (thin a b) (let ((x a) (y b)) (wide x y x a))) (wide 9 '(8) 7 6)",
+    "(define (call f x) (f x)) (list (call (lambda (x) (+ x 1)) 2) (call length '(1 2)) (try (call 7 1) (catch (e) :no)))",
+    "(define (f n) (if (= n 0) (throw (error :end \"end\" (list n))) (+ 1 (f (- n 1))))) (list (try (f 5) (catch (e) 7)) (f 3))",
+    "(define (count n) (let ((seen 0)) (define (go i) (if (= i 0) seen (begin (set! seen (+ seen i)) (go (- i 1))))) (go n))) (count 12)",
+    "(define (g xs b) (if b (length xs) 0)) (define (f xs n) (- 100 (g xs (< n 2.5)))) (f '(1 2) 1)",
+    "(define (f n k) (if (= n 0) (k 1) (f (- n 1) (lambda (v) (k (* v n)))))) (f 6 (lambda (v) v))",
 ];
 
 #[test]
@@ -189,6 +198,8 @@ fn a_run_parked_inside_a_held_operation_goes_on_from_its_written_form() {
     for src in [
         PROGRAMS[2],
         PROGRAMS[5],
+        PROGRAMS[12],
+        PROGRAMS[14],
         "(define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) (fib 7)",
     ] {
         for quantum in 1..12 {

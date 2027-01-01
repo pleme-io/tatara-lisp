@@ -45,7 +45,9 @@ pub enum Value {
     /// Raised by `(throw err)`. Caught by `(try ... (catch (e) ...))`.
     Error(Arc<ErrorObj>),
     /// Escape hatch: unevaluated source form carried as a value, e.g. after
-    /// `(quote x)`. Preserves span info.
+    /// `(quote x)`. Preserves span info. Make one with [`Value::sexp`] and read
+    /// one with [`Value::as_sexp`]: its two fields will become one shared pair,
+    /// because they alone make every value twice the size it needs.
     Sexp(Sexp, Span),
     /// Opaque host-owned value. The embedder supplies these via FFI; native
     /// functions read them back via downcast. Used to expose typed Rust
@@ -228,6 +230,28 @@ impl Value {
 
     pub fn string(s: impl Into<Arc<str>>) -> Self {
         Self::Str(s.into())
+    }
+
+    /// A source form carried as a value, with where it was read.
+    pub fn sexp(form: Sexp, span: Span) -> Self {
+        Self::Sexp(form, span)
+    }
+
+    /// The source form this value carries and where it was read, if it is one.
+    ///
+    /// ```
+    /// use tatara_lisp::{Sexp, Span};
+    /// use tatara_lisp_eval::Value;
+    /// let quoted = Value::sexp(Sexp::int(3), Span::synthetic());
+    /// assert_eq!(quoted.as_sexp(), Some((&Sexp::int(3), Span::synthetic())));
+    /// assert_eq!(Value::Int(3).as_sexp(), None);
+    /// ```
+    #[must_use]
+    pub fn as_sexp(&self) -> Option<(&Sexp, Span)> {
+        match self {
+            Self::Sexp(form, span) => Some((form, *span)),
+            _ => None,
+        }
     }
 
     pub fn list<I: IntoIterator<Item = Value>>(xs: I) -> Self {

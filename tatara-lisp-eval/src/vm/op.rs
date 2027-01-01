@@ -5,6 +5,8 @@
 //! so the compiler emits balanced code; mismatches are caught by the
 //! `assert_balanced` invariant in tests.
 
+use super::fuse::{Kind, Num};
+
 /// One bytecode instruction. The `usize` arguments are indices into
 /// the chunk's const pool, the locals array, or absolute IP offsets
 /// (for jumps). All offsets are absolute (within a chunk) so we don't
@@ -222,44 +224,54 @@ impl Arith {
     /// An integer meets a float as a float, but the two are compared exactly,
     /// so that comparison is the function's.
     #[must_use]
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::cast_precision_loss)]
+    pub(crate) fn nums(self, a: Num, b: Num) -> Option<Num> {
+        if !matches!((a.kind, b.kind), (Kind::I, Kind::I)) {
+            return self.floats(a, b);
+        }
+        let (a, b) = (a.as_int(), b.as_int());
+        match self {
+            Self::Add => a.checked_add(b).map(Num::int),
+            Self::Sub => a.checked_sub(b).map(Num::int),
+            Self::Mul => a.checked_mul(b).map(Num::int),
+            Self::Lt => Some(Num::truth(a < b)),
+            Self::Gt => Some(Num::truth(a > b)),
+            Self::Le => Some(Num::truth(a <= b)),
+            Self::Ge => Some(Num::truth(a >= b)),
+            Self::NumEq | Self::Equal => Some(Num::truth(a == b)),
+            Self::NotEqual => Some(Num::truth(a != b)),
+            Self::Div => match a.checked_rem(b)? {
+                0 => a.checked_div(b).map(Num::int),
+                _ => Some(Num::float(a as f64 / b as f64)),
+            },
+            Self::Modulo | Self::Mod => a.checked_rem_euclid(b).map(Num::int),
+        }
+    }
+
     #[allow(clippy::float_cmp, clippy::cast_precision_loss)]
-    pub(crate) fn nums(self, a: super::fuse::Num, b: super::fuse::Num) -> Option<super::fuse::Num> {
-        use super::fuse::Num::{B, F, I};
-        match (a, b) {
-            (I(a), I(b)) => match self {
-                Self::Add => a.checked_add(b).map(I),
-                Self::Sub => a.checked_sub(b).map(I),
-                Self::Mul => a.checked_mul(b).map(I),
-                Self::Lt => Some(B(a < b)),
-                Self::Gt => Some(B(a > b)),
-                Self::Le => Some(B(a <= b)),
-                Self::Ge => Some(B(a >= b)),
-                Self::NumEq | Self::Equal => Some(B(a == b)),
-                Self::NotEqual => Some(B(a != b)),
-                Self::Div => match a.checked_rem(b)? {
-                    0 => a.checked_div(b).map(I),
-                    _ => Some(F(a as f64 / b as f64)),
-                },
-                Self::Modulo | Self::Mod => a.checked_rem_euclid(b).map(I),
-            },
-            (F(a), F(b)) => match self {
-                Self::Add => Some(F(a + b)),
-                Self::Sub => Some(F(a - b)),
-                Self::Mul => Some(F(a * b)),
-                Self::Lt => Some(B(a < b)),
-                Self::Gt => Some(B(a > b)),
-                Self::Le => Some(B(a <= b)),
-                Self::Ge => Some(B(a >= b)),
-                Self::NumEq | Self::Equal => Some(B(a == b)),
-                Self::NotEqual => Some(B(a != b)),
-                Self::Div => (b != 0.0).then(|| F(a / b)),
-                Self::Modulo | Self::Mod => None,
-            },
-            (I(0), F(b)) if matches!(self, Self::Sub) => Some(F(-b)),
-            (I(a), F(b)) if self.mixes() => self.nums(F(a as f64), F(b)),
-            (F(a), I(b)) if self.mixes() => self.nums(F(a), F(b as f64)),
-            _ => None,
+    fn floats(self, a: Num, b: Num) -> Option<Num> {
+        let (a, b) = match (a.kind, b.kind) {
+            (Kind::F, Kind::F) => (a.as_float(), b.as_float()),
+            (Kind::I, Kind::F) if a.as_int() == 0 && matches!(self, Self::Sub) => {
+                return Some(Num::float(-b.as_float()));
+            }
+            (Kind::I, Kind::F) if self.mixes() => (a.as_int() as f64, b.as_float()),
+            (Kind::F, Kind::I) if self.mixes() => (a.as_float(), b.as_int() as f64),
+            _ => return None,
+        };
+        match self {
+            Self::Add => Some(Num::float(a + b)),
+            Self::Sub => Some(Num::float(a - b)),
+            Self::Mul => Some(Num::float(a * b)),
+            Self::Lt => Some(Num::truth(a < b)),
+            Self::Gt => Some(Num::truth(a > b)),
+            Self::Le => Some(Num::truth(a <= b)),
+            Self::Ge => Some(Num::truth(a >= b)),
+            Self::NumEq | Self::Equal => Some(Num::truth(a == b)),
+            Self::NotEqual => Some(Num::truth(a != b)),
+            Self::Div => (b != 0.0).then(|| Num::float(a / b)),
+            Self::Modulo | Self::Mod => None,
         }
     }
 

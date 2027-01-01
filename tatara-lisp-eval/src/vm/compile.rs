@@ -304,7 +304,7 @@ impl<'a> Compiler<'a> {
     /// span so the runtime can dispatch it through the tree-walker.
     fn emit_eval_sexp(&mut self, form: &Spanned) {
         let sexp = form.to_sexp();
-        let idx = self.chunk.consts.push(Value::Sexp(sexp, form.span));
+        let idx = self.chunk.consts.push(Value::sexp(sexp, form.span));
         self.emit_op(Op::EvalSexp(idx), form.span);
     }
 

@@ -1,11 +1,11 @@
 use std::sync::{Arc, Weak};
 
-use super::{CompiledClosure, Frame, Reach, Vm};
+use super::{Code, CompiledClosure, Frame, Reach, Vm};
 use crate::env::{Env, EnvStamp};
 use crate::ffi::FnRegistry;
 use crate::value::{NativeFn, Value};
 use crate::vm::chunk::{Chunk, FnRef};
-use crate::vm::fuse::{bit, Group, Num, MOST_ARGS};
+use crate::vm::fuse::{bit, push, Callee, Group, Here, Num, MOST_ARGS};
 use crate::vm::op::{Arith, Op};
 
 const FEWEST: usize = 16;
@@ -24,6 +24,12 @@ fn held(kind: Arith) -> Value {
 #[inline]
 fn holds(v: &Value, kind: Arith) -> bool {
     matches!(v, Value::Float(x) if x.to_bits() == HELD | kind as u64)
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn both(kind: Arith, a: &Value, b: &Value) -> Option<Num> {
+    kind.nums(Num::of(a)?, Num::of(b)?)
 }
 
 struct Link {
@@ -146,8 +152,10 @@ impl Links {
 enum Next {
     Stop,
     Enter(Arc<CompiledClosure>, usize),
+    Again(usize),
     Turn(Arc<CompiledClosure>),
-    Back(Value),
+    Back,
+    Say(Num),
 }
 
 #[inline]
@@ -161,7 +169,7 @@ fn copy(v: &Value) -> Value {
 #[inline]
 fn room(stack: &mut Vec<Value>, to: usize) {
     while stack.len() < to {
-        stack.push(Value::Nil);
+        push(stack, || Value::Nil);
     }
 }
 
@@ -222,18 +230,24 @@ impl Vm {
             if depth > deepest {
                 break;
             }
-            let Some(frame) = frames.last_mut() else {
+            let Some((frame, below)) = frames.split_last_mut() else {
                 break;
             };
             if !frame.plain() {
                 break;
             }
-            let Some(cc) = &frame.cc else {
-                break;
+            let (cc, owner) = match &frame.cc {
+                Code::Own(cc) => (cc, depth - 1),
+                Code::Same(i) => match below.get(*i).map(|f| &f.cc) {
+                    Some(Code::Own(cc)) => (cc, *i),
+                    _ => break,
+                },
+                Code::Gone => break,
             };
             let ops = &cc.body.ops[..];
             let fused = (frame.func_ref != FnRef::Top).then(|| cc.body.fused(&cc.chunk));
             let base = frame.locals_base;
+            let here = Here { code: cc, base };
             let mut ip = frame.ip;
             let next = 'run: loop {
                 let entry = fused.and_then(|f| Some((f, f.at.get(ip)?)));
@@ -246,7 +260,7 @@ impl Vm {
                         Group::Plain => {}
                         Group::Hold(kind) => {
                             if links.allows(bit(*kind), env, registry) {
-                                stack.push(held(*kind));
+                                push(stack, || held(*kind));
                                 left -= 1;
                                 ip += 1;
                                 continue;
@@ -254,8 +268,8 @@ impl Vm {
                         }
                         Group::Push(sum) => {
                             if links.allows(sum.needs, env, registry) {
-                                if let Some(n) = f.sum(sum.expr, stack, base) {
-                                    stack.push(n.value());
+                                if let Some(n) = f.sum(sum.expr, stack, here) {
+                                    n.push_on(stack);
                                     left -= spans;
                                     ip += spans;
                                     continue;
@@ -264,7 +278,7 @@ impl Vm {
                         }
                         Group::Unless { test, otherwise } => {
                             if links.allows(test.needs, env, registry) {
-                                if let Some(n) = f.sum(test.expr, stack, base) {
+                                if let Some(n) = f.sum(test.expr, stack, here) {
                                     left -= spans;
                                     ip = if n.truthy() {
                                         ip + spans
@@ -277,14 +291,14 @@ impl Vm {
                         }
                         Group::Answer(sum) => {
                             if depth > 1 && links.allows(sum.needs, env, registry) {
-                                if let Some(n) = f.sum(sum.expr, stack, base) {
+                                if let Some(n) = f.sum(sum.expr, stack, here) {
                                     left -= spans;
-                                    break Next::Back(n.value());
+                                    break Next::Say(n);
                                 }
                             }
                         }
                         Group::Invoke {
-                            name,
+                            callee,
                             args,
                             count,
                             needs,
@@ -293,30 +307,50 @@ impl Vm {
                             if !links.meets(env, registry) || !links.allows(*needs, env, registry) {
                                 break 'plain;
                             }
-                            let n = usize::from(*count);
-                            let mut nums = [Num::I(0); MOST_ARGS];
-                            for (num, expr) in nums.iter_mut().zip(&f.args[*args as usize..][..n]) {
-                                let Some(got) = f.sum(*expr, stack, base) else {
-                                    break 'plain;
-                                };
-                                *num = got;
-                            }
-                            let Some(Link {
-                                code: Some(code), ..
-                            }) = links.link(env, &cc.chunk, *name as usize)
-                            else {
-                                break 'plain;
+                            let found = match callee {
+                                Callee::Global(name) => {
+                                    match links.link(env, &cc.chunk, *name as usize) {
+                                        Some(Link {
+                                            code: Some(code), ..
+                                        }) => Ok(code),
+                                        _ => break 'plain,
+                                    }
+                                }
+                                Callee::Local(i) => match stack.get(base + *i as usize) {
+                                    Some(Value::Foreign(any)) => {
+                                        match Arc::clone(any).downcast::<CompiledClosure>() {
+                                            Ok(code) => Err(code),
+                                            Err(_) => break 'plain,
+                                        }
+                                    }
+                                    _ => break 'plain,
+                                },
                             };
+                            let code = match &found {
+                                Ok(code) => *code,
+                                Err(code) => code,
+                            };
+                            let n = usize::from(*count);
                             if !fits(code, n) {
                                 break 'plain;
                             }
-                            left -= spans;
+                            let exprs = &f.args[*args as usize..][..n];
+                            let again = Arc::ptr_eq(code, cc);
                             let tail = *tail && depth > 1;
-                            if tail && Arc::ptr_eq(code, cc) {
-                                let locals = code.body.locals;
-                                stack.truncate(base + locals);
+                            let mut nums = [Num::int(0); MOST_ARGS];
+                            let mut scalar = true;
+                            for (num, expr) in nums.iter_mut().zip(exprs) {
+                                let Some(got) = f.sum(*expr, stack, here) else {
+                                    scalar = false;
+                                    break;
+                                };
+                                *num = got;
+                            }
+                            if scalar && tail && again {
+                                left -= spans;
+                                stack.truncate(base + code.body.locals);
                                 for (slot, num) in stack[base..].iter_mut().zip(&nums[..n]) {
-                                    *slot = num.value();
+                                    num.put(slot);
                                 }
                                 for slot in &mut stack[base + n..] {
                                     *slot = Value::Nil;
@@ -326,19 +360,42 @@ impl Vm {
                                 ip = 0;
                                 continue 'run;
                             }
-                            let to = if tail {
-                                stack.truncate(base);
-                                base
-                            } else {
-                                stack.len()
-                            };
-                            stack.extend(nums[..n].iter().map(|num| num.value()));
-                            room(stack, to + code.body.locals);
+                            let to = stack.len();
+                            if scalar {
+                                for num in &nums[..n] {
+                                    num.push_on(stack);
+                                }
+                            } else if !f.gather(exprs, stack, here) {
+                                break 'plain;
+                            }
+                            left -= spans;
                             ip += spans;
-                            break 'run if tail {
-                                Next::Turn(Arc::clone(code))
+                            if tail {
+                                for i in 0..n {
+                                    stack.swap(base + i, to + i);
+                                }
+                                stack.truncate(base + n);
+                                room(stack, base + code.body.locals);
+                                if again {
+                                    frame.rare = None;
+                                    crate::closed::settle_many();
+                                    ip = 0;
+                                    continue 'run;
+                                }
                             } else {
-                                Next::Enter(Arc::clone(code), to)
+                                room(stack, to + code.body.locals);
+                                if again {
+                                    break 'run Next::Again(to);
+                                }
+                            }
+                            let code = match found {
+                                Ok(code) => Arc::clone(code),
+                                Err(code) => code,
+                            };
+                            break 'run if tail {
+                                Next::Turn(code)
+                            } else {
+                                Next::Enter(code, to)
                             };
                         }
                     }
@@ -365,10 +422,10 @@ impl Vm {
                         };
                         stack[base + i] = v;
                     }
-                    Op::Int(n) => stack.push(Value::Int(n)),
-                    Op::Nil => stack.push(Value::Nil),
-                    Op::True => stack.push(Value::Bool(true)),
-                    Op::False => stack.push(Value::Bool(false)),
+                    Op::Int(n) => push(stack, || Value::Int(n)),
+                    Op::Nil => push(stack, || Value::Nil),
+                    Op::True => push(stack, || Value::Bool(true)),
+                    Op::False => push(stack, || Value::Bool(false)),
                     Op::Const(i) => stack.push(copy(cc.chunk.consts.get(i))),
                     Op::LoadCaptured(i) => {
                         let Some(v) = cc
@@ -427,25 +484,22 @@ impl Vm {
                         if !holds(callee, kind) {
                             break Next::Stop;
                         }
-                        let Some(n) = Num::of(a)
-                            .zip(Num::of(b))
-                            .and_then(|(a, b)| kind.nums(a, b))
-                        else {
+                        let Some(n) = both(kind, a, b) else {
                             break Next::Stop;
                         };
                         let to = stack.len() - 3;
                         stack.truncate(to + 1);
-                        stack[to] = n.value();
+                        n.put(&mut stack[to]);
                     }
                     Op::Return => {
                         if depth == 1 {
                             break Next::Stop;
                         }
-                        let Some(v) = stack.pop() else {
+                        if stack.len() <= base {
                             break Next::Stop;
-                        };
+                        }
                         left -= 1;
-                        break Next::Back(v);
+                        break Next::Back;
                     }
                     Op::Call(n) | Op::TailCall(n) => {
                         let Some(at) = stack.len().checked_sub(n + 1) else {
@@ -501,16 +555,34 @@ impl Vm {
                 Next::Turn(code) => {
                     frame.func_ref = FnRef::Table(code.fn_index);
                     frame.stack_base = base + code.body.locals;
-                    frame.cc = Some(code);
+                    frame.cc = Code::Own(code);
                     frame.ip = 0;
                     frame.rare = None;
                     crate::closed::settle_many();
                 }
-                Next::Enter(code, locals_base) => frames.push(Frame::of(code, locals_base)),
-                Next::Back(v) => {
+                Next::Enter(code, locals_base) => push(frames, || Frame::of(code, locals_base)),
+                Next::Again(locals_base) => {
+                    let (func_ref, locals) = (frame.func_ref, frame.stack_base - base);
+                    push(frames, || Frame {
+                        cc: Code::Same(owner),
+                        func_ref,
+                        ip: 0,
+                        locals_base,
+                        stack_base: locals_base + locals,
+                        rare: None,
+                        ended: crate::closed::mark(),
+                    });
+                }
+                Next::Say(n) => {
                     frames.truncate(depth - 1);
                     stack.truncate(base);
-                    stack.push(v);
+                    n.push_on(stack);
+                }
+                Next::Back => {
+                    frames.truncate(depth - 1);
+                    let last = stack.len() - 1;
+                    stack.swap(base, last);
+                    stack.truncate(base + 1);
                 }
             }
         }

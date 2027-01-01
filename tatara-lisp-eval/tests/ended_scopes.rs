@@ -206,6 +206,13 @@ const SHAPES: &[(&str, &str)] = &[
            (define g (hash-map-get e :f)) (g))",
     ),
     (
+        "a function beside a list of 600 lists that a map also holds",
+        "(define (step) (define s (sentinel)) \
+           (define b (map (lambda (x) (list x)) (range 0 600))) \
+           (define m (hash-map :go (lambda (x) (+ x (length b))) :rows b)) \
+           (define go (hash-map-get m :go)) (define r (go 1)) r)",
+    ),
+    (
         "a function returned, used and dropped",
         "(define (make) (define s (sentinel)) (define own (lambda (x) (+ x 1))) \
            (lambda (x) (own x))) \
@@ -385,6 +392,24 @@ const LIVE: &[(&str, &str, &str, &str)] = &[
         "(define (make k) (define own (lambda (x) (+ x k))) (list (lambda (x) (own x)) 2 3)) \
          (define one (make 10)) (define two (append one (list 4))) (define one 0)",
         "((car two) 1)",
+        "11",
+    ),
+    (
+        "one returned from beside a list of 600 lists that a map also holds",
+        "(define (make k) (define b (map (lambda (x) (list x)) (range 0 600))) \
+           (define own (lambda (x) (+ x k (length b)))) (define m (hash-map :go own :rows b)) \
+           (lambda (x) ((hash-map-get m :go) x))) \
+         (define kept (make 10))",
+        "(kept 1)",
+        "611",
+    ),
+    (
+        "one at the end of a list of 600 lists that outlives the scope",
+        "(define (make k) (define own (lambda (x) (+ x k))) \
+           (define b (append (map (lambda (x) (list x)) (range 0 600)) (list (lambda (x) (own x))))) \
+           (define m (hash-map :go own :rows b)) b) \
+         (define kept (make 10))",
+        "((car (reverse kept)) 1)",
         "11",
     ),
     (

@@ -145,14 +145,39 @@ impl<'a> Walk<'a> {
         }
         walk.steps = limit;
         let mut next = 1;
-        while next < walk.seen.len() {
+        while next < walk.seen.len() && walk.steps > 0 {
             walk.open(next);
-            if walk.steps == 0 {
-                return false;
-            }
             next += 1;
         }
-        !walk.root_is_live()
+        if walk.steps == 0 {
+            walk.all_that_reach_the_root_are_explained()
+        } else {
+            !walk.root_is_live()
+        }
+    }
+
+    fn all_that_reach_the_root_are_explained(&self) -> bool {
+        let mut holders = vec![Vec::new(); self.seen.len()];
+        for (i, seen) in self.seen.iter().enumerate() {
+            for &reached in &self.edges[seen.out.0..seen.out.1] {
+                holders[reached].push(i);
+            }
+        }
+        let mut reaches = vec![false; self.seen.len()];
+        reaches[0] = true;
+        let mut todo = vec![0];
+        while let Some(i) = todo.pop() {
+            if !self.explained(i) {
+                return false;
+            }
+            for &holder in &holders[i] {
+                if !reaches[holder] {
+                    reaches[holder] = true;
+                    todo.push(holder);
+                }
+            }
+        }
+        true
     }
 
     fn explained(&self, i: usize) -> bool {

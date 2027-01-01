@@ -1335,6 +1335,7 @@ fn value_eq_shallow(a: &Value, b: &Value) -> bool {
         (Value::List(a), Value::List(b)) => Arc::ptr_eq(a, b) || a.ptr_eq(b),
         (Value::NativeFn(a), Value::NativeFn(b)) => a.name == b.name,
         (Value::Closure(a), Value::Closure(b)) => Arc::ptr_eq(a, b),
+        (Value::Foreign(a), Value::Foreign(b)) => Arc::ptr_eq(a, b),
         _ => false,
     }
 }

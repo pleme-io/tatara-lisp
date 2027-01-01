@@ -167,3 +167,14 @@ fn a_hundred_thousand_turns_hold_no_more_than_the_first() {
         "100001"
     );
 }
+
+#[test]
+fn a_host_value_is_equal_to_itself_alone() {
+    assert_eq!(
+        says(
+            "(define c (coroutine (lambda (x) x)))
+             (list (equal? c c) (equal? (list c) (list c)) (equal? c (coroutine (lambda (x) x))))"
+        ),
+        "(#t #t #f)"
+    );
+}

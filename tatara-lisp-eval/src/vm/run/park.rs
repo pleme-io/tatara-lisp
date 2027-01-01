@@ -372,13 +372,8 @@ impl Vm {
             stack,
             frames,
             budget,
-            burned: 0,
-            slice: 0,
             started: true,
-            blocked: false,
-            globals: crate::fasthash::FastMap::default(),
-            operators: (0, [false; crate::vm::op::Arith::COUNT]),
-            entry: None,
+            ..Self::bare()
         })
     }
 }

@@ -29,6 +29,7 @@
 
 pub mod chunk;
 pub mod compile;
+pub(crate) mod fuse;
 pub mod op;
 #[cfg(test)]
 mod parity;
@@ -38,6 +39,6 @@ pub use chunk::{Chunk, ConstPool, Fingerprint, FnRef};
 pub use compile::{compile_program, CompileError, Compiler};
 pub use op::Op;
 pub use run::{
-    Budget, FindHandle, NameHandle, Park, ParkError, Parked, ParkedFrame, ParkedHandler, ParkedValue, Progress, Vm,
-    VmError, DEFAULT_FUEL, DEFAULT_MAX_DEPTH,
+    Budget, FindHandle, NameHandle, Park, ParkError, Parked, ParkedFrame, ParkedHandler,
+    ParkedValue, Progress, Vm, VmError, DEFAULT_FUEL, DEFAULT_MAX_DEPTH,
 };

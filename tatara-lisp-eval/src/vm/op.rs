@@ -9,7 +9,7 @@
 /// the chunk's const pool, the locals array, or absolute IP offsets
 /// (for jumps). All offsets are absolute (within a chunk) so we don't
 /// need to recompute relative offsets when patching.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
     // ── Literals + constants ──────────────────────────────────────
     /// `→ v` — push constant from `chunk.consts[idx]`.
@@ -151,11 +151,14 @@ pub enum Arith {
     NumEq,
     Equal,
     NotEqual,
+    Div,
+    Modulo,
+    Mod,
 }
 
 impl Arith {
     /// How many kinds there are: the size of every per-kind table.
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 13;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::Add,
@@ -168,13 +171,16 @@ impl Arith {
         Self::NumEq,
         Self::Equal,
         Self::NotEqual,
+        Self::Div,
+        Self::Modulo,
+        Self::Mod,
     ];
 
     /// The kinds the standard library's own primitives answer, adopted when
-    /// it is installed. [`Self::Equal`] and [`Self::NotEqual`] name functions
+    /// it is installed. [`Self::Equal`], [`Self::NotEqual`] and [`Self::Mod`] name functions
     /// an embedder defines; they run in place only after the embedder adopts
     /// its own (`Interpreter::adopt_operator`).
-    pub const CORE: [Self; 8] = [
+    pub const CORE: [Self; 10] = [
         Self::Add,
         Self::Sub,
         Self::Mul,
@@ -183,6 +189,8 @@ impl Arith {
         Self::Le,
         Self::Ge,
         Self::NumEq,
+        Self::Div,
+        Self::Modulo,
     ];
 
     #[must_use]
@@ -198,6 +206,9 @@ impl Arith {
             Self::NumEq => "=",
             Self::Equal => "equal?",
             Self::NotEqual => "not=",
+            Self::Div => "/",
+            Self::Modulo => "modulo",
+            Self::Mod => "mod",
         }
     }
 
@@ -206,36 +217,53 @@ impl Arith {
         Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
 
+    /// `a` and `b` through this operator, or `None` where the function itself
+    /// must answer: an overflow, a division by zero, a pair it does not take.
+    /// An integer meets a float as a float, but the two are compared exactly,
+    /// so that comparison is the function's.
     #[must_use]
-    pub fn ints(self, a: i64, b: i64) -> Option<crate::value::Value> {
-        use crate::value::Value::{Bool, Int};
-        match self {
-            Self::Add => a.checked_add(b).map(Int),
-            Self::Sub => a.checked_sub(b).map(Int),
-            Self::Mul => a.checked_mul(b).map(Int),
-            Self::Lt => Some(Bool(a < b)),
-            Self::Gt => Some(Bool(a > b)),
-            Self::Le => Some(Bool(a <= b)),
-            Self::Ge => Some(Bool(a >= b)),
-            Self::NumEq | Self::Equal => Some(Bool(a == b)),
-            Self::NotEqual => Some(Bool(a != b)),
+    #[inline]
+    #[allow(clippy::float_cmp, clippy::cast_precision_loss)]
+    pub(crate) fn nums(self, a: super::fuse::Num, b: super::fuse::Num) -> Option<super::fuse::Num> {
+        use super::fuse::Num::{B, F, I};
+        match (a, b) {
+            (I(a), I(b)) => match self {
+                Self::Add => a.checked_add(b).map(I),
+                Self::Sub => a.checked_sub(b).map(I),
+                Self::Mul => a.checked_mul(b).map(I),
+                Self::Lt => Some(B(a < b)),
+                Self::Gt => Some(B(a > b)),
+                Self::Le => Some(B(a <= b)),
+                Self::Ge => Some(B(a >= b)),
+                Self::NumEq | Self::Equal => Some(B(a == b)),
+                Self::NotEqual => Some(B(a != b)),
+                Self::Div => match a.checked_rem(b)? {
+                    0 => a.checked_div(b).map(I),
+                    _ => Some(F(a as f64 / b as f64)),
+                },
+                Self::Modulo | Self::Mod => a.checked_rem_euclid(b).map(I),
+            },
+            (F(a), F(b)) => match self {
+                Self::Add => Some(F(a + b)),
+                Self::Sub => Some(F(a - b)),
+                Self::Mul => Some(F(a * b)),
+                Self::Lt => Some(B(a < b)),
+                Self::Gt => Some(B(a > b)),
+                Self::Le => Some(B(a <= b)),
+                Self::Ge => Some(B(a >= b)),
+                Self::NumEq | Self::Equal => Some(B(a == b)),
+                Self::NotEqual => Some(B(a != b)),
+                Self::Div => (b != 0.0).then(|| F(a / b)),
+                Self::Modulo | Self::Mod => None,
+            },
+            (I(0), F(b)) if matches!(self, Self::Sub) => Some(F(-b)),
+            (I(a), F(b)) if self.mixes() => self.nums(F(a as f64), F(b)),
+            (F(a), I(b)) if self.mixes() => self.nums(F(a), F(b as f64)),
+            _ => None,
         }
     }
 
-    #[must_use]
-    #[allow(clippy::float_cmp)]
-    pub fn floats(self, a: f64, b: f64) -> crate::value::Value {
-        use crate::value::Value::{Bool, Float};
-        match self {
-            Self::Add => Float(a + b),
-            Self::Sub => Float(a - b),
-            Self::Mul => Float(a * b),
-            Self::Lt => Bool(a < b),
-            Self::Gt => Bool(a > b),
-            Self::Le => Bool(a <= b),
-            Self::Ge => Bool(a >= b),
-            Self::NumEq | Self::Equal => Bool(a == b),
-            Self::NotEqual => Bool(a != b),
-        }
+    const fn mixes(self) -> bool {
+        matches!(self, Self::Add | Self::Sub | Self::Mul | Self::Div)
     }
 }

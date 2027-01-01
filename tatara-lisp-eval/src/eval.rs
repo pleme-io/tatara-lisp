@@ -444,6 +444,25 @@ impl<H: 'static> Interpreter<H> {
         self.registry.meter.budget
     }
 
+    /// Whether the VM runs groups of instructions as one. On by default; off,
+    /// it runs every instruction by itself. Both give the same values, the
+    /// same errors and the same count of instructions.
+    ///
+    /// ```
+    /// use tatara_lisp_eval::{install_full_stdlib_with, read_spanned, Interpreter, Value};
+    /// let run = |fused| {
+    ///     let mut i: Interpreter<()> = Interpreter::new();
+    ///     install_full_stdlib_with(&mut i, &mut ());
+    ///     i.set_fused(fused);
+    ///     let src = "(define (f n) (if (< n 2) n (+ (f (- n 1)) (f (- n 2))))) (f 12)";
+    ///     i.eval_program_vm(&read_spanned(src).unwrap(), &mut ()).unwrap()
+    /// };
+    /// assert!(matches!((run(true), run(false)), (Value::Int(144), Value::Int(144))));
+    /// ```
+    pub fn set_fused(&mut self, fused: bool) {
+        self.registry.fused = fused;
+    }
+
     /// Evaluation steps spent since the budget was last set — counted whether
     /// or not fuel is bounded, so a host can size a bound from a real run.
     #[must_use]

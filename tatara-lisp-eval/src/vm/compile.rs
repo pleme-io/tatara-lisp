@@ -256,6 +256,7 @@ impl<'a> Compiler<'a> {
             source_span: Span::synthetic(),
             source_body: Vec::new(),
             name: None,
+            fused: std::sync::OnceLock::new(),
         });
         Ok(())
     }
@@ -1156,6 +1157,7 @@ impl<'a> Compiler<'a> {
             // Closure when it flows into a native HoF.
             source_body: body_forms.to_vec(),
             name,
+            fused: std::sync::OnceLock::new(),
         };
         let fn_idx = self.chunk.fn_table.len();
         self.chunk.fn_table.push(Arc::new(compiled));

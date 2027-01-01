@@ -30,7 +30,7 @@ fn agree(src: &str) -> String {
     v
 }
 
-const OPERATORS: [&str; 8] = ["+", "-", "*", "<", ">", "<=", ">=", "="];
+const OPERATORS: [&str; 10] = ["+", "-", "*", "/", "modulo", "<", ">", "<=", ">=", "="];
 
 #[test]
 fn every_operator_agrees_with_the_walker_on_a_seeded_corpus() {
@@ -65,7 +65,7 @@ fn every_operator_agrees_with_the_walker_on_a_seeded_corpus() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 800);
+    assert_eq!(cases, 1000);
     assert!(overflowed > 0, "the corpus never reached an overflow edge");
 }
 

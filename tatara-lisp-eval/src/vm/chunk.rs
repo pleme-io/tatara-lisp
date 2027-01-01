@@ -140,6 +140,14 @@ pub struct CompiledFn {
     /// and the top level. Read when a budget refusal names the function it
     /// fired in, so the VM and the tree-walker name the same one.
     pub name: Option<Arc<str>>,
+    pub(crate) fused: std::sync::OnceLock<super::fuse::Fused>,
+}
+
+impl CompiledFn {
+    #[inline]
+    pub(crate) fn fused(&self, chunk: &Chunk) -> &super::fuse::Fused {
+        self.fused.get_or_init(|| super::fuse::fuse(self, chunk))
+    }
 }
 
 impl Default for CompiledFn {
@@ -154,6 +162,7 @@ impl Default for CompiledFn {
             source_span: Span::synthetic(),
             source_body: Vec::new(),
             name: None,
+            fused: std::sync::OnceLock::new(),
         }
     }
 }

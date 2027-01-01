@@ -269,10 +269,8 @@ impl Vm {
             .frames
             .iter()
             .flat_map(|frame| {
-                frame
-                    .local_cells
-                    .keys()
-                    .map(|slot| frame.locals_base + slot)
+                let cells = frame.rare.iter().flat_map(|rare| rare.cells.keys());
+                cells.map(|slot| frame.locals_base + slot)
             })
             .collect();
         let mut stack = Vec::with_capacity(self.stack.len());
@@ -500,21 +498,24 @@ impl Encoder<'_> {
     }
 
     fn frame(&mut self, index: usize, frame: &Frame) -> Result<ParkedFrame, ParkError> {
-        if !self.owns(&frame.chunk) {
+        if !self.owns(&frame.code().chunk) {
             return Err(ParkError::OtherChunk {
                 what: "a frame",
                 at: format!("frame {index}"),
             });
         }
-        let mut captures = Vec::with_capacity(frame.captures.len());
-        for ((name, _), cell) in frame.func.captures.iter().zip(&frame.captures) {
+        let code = frame.code();
+        let mut captures = Vec::with_capacity(code.captures.len());
+        for ((name, _), cell) in code.body.captures.iter().zip(&code.captures) {
             captures.push(self.cell(cell, &|| format!("capture `{name}` of frame {index}"))?);
         }
-        let mut slots: Vec<&usize> = frame.local_cells.keys().collect();
+        let none = super::Rare::default();
+        let rare = frame.rare.as_deref().unwrap_or(&none);
+        let mut slots: Vec<&usize> = rare.cells.keys().collect();
         slots.sort_unstable();
         let mut local_cells = Vec::with_capacity(slots.len());
         for slot in slots {
-            let number = self.cell(&frame.local_cells[slot], &|| {
+            let number = self.cell(&rare.cells[slot], &|| {
                 format!("local {slot} of frame {index}")
             })?;
             local_cells.push((*slot, number));
@@ -526,7 +527,7 @@ impl Encoder<'_> {
             stack_base: frame.stack_base,
             captures,
             local_cells,
-            handlers: frame
+            handlers: rare
                 .handlers
                 .iter()
                 .map(|handler| ParkedHandler {
@@ -681,26 +682,32 @@ impl<H: 'static> Decoder<'_, H> {
         for (slot, number) in &frame.local_cells {
             local_cells.insert(*slot, self.cell(*number)?);
         }
+        let handlers = frame
+            .handlers
+            .iter()
+            .map(|handler| HandlerRecord {
+                catch_ip: handler.catch_ip,
+                error_local: handler.error_local,
+                stack_at_push: handler.stack_at_push,
+            })
+            .collect();
         Ok(Frame {
-            scope: None,
-            func,
             func_ref: frame.func,
-            chunk: Arc::clone(self.chunk),
+            cc: Some(Arc::new(CompiledClosure {
+                fn_index: match frame.func {
+                    FnRef::Top => 0,
+                    FnRef::Table(i) => i,
+                },
+                body: func,
+                captures,
+                chunk: Arc::clone(self.chunk),
+                globals: self.globals.clone(),
+            })),
             ip: frame.ip,
             locals_base: frame.locals_base,
             stack_base: frame.stack_base,
-            captures,
-            local_cells,
+            rare: super::Rare::of(None, local_cells, handlers),
             ended: crate::closed::mark(),
-            handlers: frame
-                .handlers
-                .iter()
-                .map(|handler| HandlerRecord {
-                    catch_ip: handler.catch_ip,
-                    error_local: handler.error_local,
-                    stack_at_push: handler.stack_at_push,
-                })
-                .collect(),
         })
     }
 }

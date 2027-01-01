@@ -58,9 +58,12 @@ fn a_non_tail_recursive_call_allocates_nothing_per_call() {
 
 #[test]
 fn an_operator_on_the_stack_floor_runs_in_place() {
-    let in_place = allocations_running("(+ 1.5 2.5)");
-    let called = allocations_running("(+ 1 2.5)");
+    let in_place = allocations_running("(< 1.5 2.5)");
+    let called = allocations_running("(< 1 2.5)");
     assert!(in_place < called, "in place {in_place}, called {called}");
+    let same = allocations_running("(+ 1.5 2.5)");
+    let mixed = allocations_running("(+ 1 2.5)");
+    assert_eq!(mixed, same, "an integer meets a float in place");
 }
 
 fn allocations_compiling(src: &str) -> (usize, tatara_lisp_eval::vm::Chunk) {

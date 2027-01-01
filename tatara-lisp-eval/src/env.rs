@@ -681,6 +681,18 @@ impl Env {
         Some(EnvStamp { depth, frames })
     }
 
+    /// Whether nothing has been written to this environment since `was` was
+    /// taken from it. An environment that is not that one answers `false`.
+    #[inline]
+    pub(crate) fn still(&self, was: &EnvStamp) -> bool {
+        self.frames.len() == was.depth
+            && self
+                .frames
+                .iter()
+                .zip(&was.frames)
+                .all(|(frame, &version)| frame.version.load(Ordering::Acquire) == version)
+    }
+
     /// Look up `name`, walking from innermost to outermost frame.
     pub fn lookup(&self, name: &str) -> Option<Value> {
         let name = Name::of(name);

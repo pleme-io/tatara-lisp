@@ -462,6 +462,8 @@ pub(crate) struct FnRegistry<H> {
     pub(crate) unwind: crate::observe::Unwind,
     /// Early reuse is on (`Interpreter::set_early_reuse`). Off by default.
     pub(crate) early_reuse: bool,
+    /// The VM runs groups of instructions as one (`Interpreter::set_fused`).
+    pub(crate) fused: bool,
     /// Each closure's last reads, computed once. Shared by clones.
     pub(crate) reuse: Arc<crate::reuse::Cache>,
 }
@@ -566,6 +568,7 @@ impl<H> Clone for FnRegistry<H> {
             observer: self.observer.clone(),
             unwind: crate::observe::Unwind::default(),
             early_reuse: self.early_reuse,
+            fused: self.fused,
             reuse: Arc::clone(&self.reuse),
         }
     }
@@ -584,6 +587,7 @@ impl<H> Default for FnRegistry<H> {
             observer: None,
             unwind: crate::observe::Unwind::default(),
             early_reuse: false,
+            fused: true,
             reuse: Arc::default(),
         }
     }
@@ -651,14 +655,9 @@ impl<H> FnRegistry<H> {
         addr != 0
     }
 
-    pub(crate) fn operators_intact(&self) -> [bool; crate::vm::op::Arith::COUNT] {
-        crate::vm::op::Arith::ALL.map(|kind| {
-            let adopted = self.operators[kind as usize];
-            adopted != 0
-                && self
-                    .lookup(kind.name())
-                    .is_some_and(|e| e.callable.addr() == adopted)
-        })
+    pub(crate) fn operator_intact(&self, kind: crate::vm::op::Arith) -> bool {
+        let adopted = self.operators[kind as usize];
+        adopted != 0 && self.addr_of(kind.name()) == adopted
     }
 }
 

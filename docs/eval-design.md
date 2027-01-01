@@ -407,3 +407,22 @@ async fn repl_endpoint(State(ctx): State<HanshiHost>, body: String) -> Json<Repl
 Everything above is the v1 surface. Additions require a follow-up design doc.
 This keeps the evaluator small enough that it can be audited in one sitting —
 a prerequisite for trusting it to drive a $30k machine.
+
+## Coroutines
+
+A coroutine is one more `Vm` whose stack is kept between two resumes
+(`tatara-lisp-eval/src/coroutine.rs`). `coroutine-yield` is a built-in that
+answers a mark; the VM of the coroutine reads the mark, sets the value aside
+for the resumer and leaves its frames as they are. The next resume puts the
+value it was sent where the yield's answer belongs.
+
+| Where a yield stands | What happens |
+|---|---|
+| in a function the VM runs, at any depth | the coroutine stops there |
+| in a function a built-in calls (`map`, `sort`) | refused by name |
+| in a function that holds `eval`, `delay` or `macroexpand` | refused by name |
+| outside of every coroutine | refused by name |
+
+A function the tree-walker made runs on the VM inside a coroutine. Its code is
+compiled once; the names it does not hold are looked up, and set, in the
+environment it was made in, so a closure beside it sees every change.

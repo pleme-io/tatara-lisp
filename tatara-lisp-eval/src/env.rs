@@ -562,6 +562,16 @@ impl Env {
         env
     }
 
+    /// The program's own frame alone, without the scopes inside it.
+    #[must_use]
+    pub(crate) fn outermost(&self) -> Self {
+        let mut env = self.clone();
+        env.frames.truncate(1);
+        env.write_floor = env.write_floor.min(1);
+        env.moves = None;
+        env
+    }
+
     /// Why this environment's lower frames are closed, if they are.
     #[must_use]
     pub fn seal(&self) -> Option<Seal> {

@@ -24,6 +24,7 @@ mod park;
 
 pub(crate) trait Reach<H: 'static> {
     const BLOCKS: bool;
+    const HANDS_OVER: bool;
     fn registry(&self) -> &FnRegistry<H>;
     fn globals(&self) -> &Env;
     fn may_park(&self, callee: &Value) -> bool;
@@ -37,8 +38,86 @@ pub(crate) trait Reach<H: 'static> {
     fn eval_sexp(&mut self, form: &tatara_lisp::Spanned, host: &mut H) -> Result<Value, EvalError>;
 }
 
+type Lifted = Option<(Arc<Chunk>, usize)>;
+
+const LIFTS_KEPT: usize = 4096;
+
+thread_local! {
+    static LIFTED: std::cell::RefCell<
+        crate::fasthash::FastMap<usize, (std::sync::Weak<crate::value::Closure>, Lifted)>,
+    > = std::cell::RefCell::default();
+}
+
+/// A tree-walker closure as VM code that runs in the closure's own
+/// environment, or `None` when its body holds a form only the tree-walker
+/// runs. The code is made once for each closure.
+pub(crate) fn compiled(c: &Arc<crate::value::Closure>) -> Option<CompiledClosure> {
+    let key = Arc::as_ptr(c) as usize;
+    let kept = LIFTED.with(|all| all.borrow().get(&key).map(|(_, lifted)| lifted.clone()));
+    let lifted = kept.unwrap_or_else(|| {
+        let lifted = code_of(c);
+        LIFTED.with(|all| {
+            let mut all = all.borrow_mut();
+            if all.len() >= LIFTS_KEPT {
+                all.retain(|_, (of, _)| of.strong_count() > 0);
+            }
+            if all.len() >= LIFTS_KEPT {
+                all.clear();
+            }
+            all.insert(key, (Arc::downgrade(c), lifted.clone()));
+        });
+        lifted
+    });
+    let (chunk, fn_index) = lifted?;
+    Some(CompiledClosure {
+        body: Arc::clone(&chunk.fn_table[fn_index]),
+        captures: Vec::new(),
+        chunk,
+        globals: c.captured_env.clone(),
+        fn_index,
+    })
+}
+
+fn code_of(c: &crate::value::Closure) -> Lifted {
+    use tatara_lisp::{Atom, Spanned, SpannedForm};
+    let word = |name: &str| Spanned::new(c.source, SpannedForm::Atom(Atom::Symbol(name.into())));
+    let mut params: Vec<Spanned> = c.params.iter().map(|p| word(p)).collect();
+    if let Some(rest) = &c.rest {
+        params.extend([word("&rest"), word(rest)]);
+    }
+    let mut form = vec![
+        word("lambda"),
+        Spanned::new(c.source, SpannedForm::List(params)),
+    ];
+    form.extend(c.body.iter().cloned());
+    let mut chunk =
+        super::compile::compile_program(&[Spanned::new(c.source, SpannedForm::List(form))]).ok()?;
+    let fn_index = chunk.fn_table.len().checked_sub(1)?;
+    Arc::get_mut(&mut chunk.fn_table[fn_index])?.name = c.name.clone();
+    let walks = chunk
+        .fn_table
+        .iter()
+        .any(|f| f.ops.iter().any(|op| matches!(op, Op::EvalSexp(_))));
+    (!walks).then(|| (Arc::new(chunk), fn_index))
+}
+
+#[derive(Debug)]
+struct Handed(Value);
+
+pub(crate) fn hand_over(v: Value) -> Value {
+    Value::Foreign(Arc::new(Handed(v)))
+}
+
+pub(crate) fn handed(v: &Value) -> Option<Value> {
+    match v {
+        Value::Foreign(any) => any.downcast_ref::<Handed>().map(|h| h.0.clone()),
+        _ => None,
+    }
+}
+
 impl<H: 'static> Reach<H> for Interpreter<H> {
     const BLOCKS: bool = true;
+    const HANDS_OVER: bool = false;
     fn registry(&self) -> &FnRegistry<H> {
         &self.registry
     }
@@ -62,14 +141,15 @@ impl<H: 'static> Reach<H> for Interpreter<H> {
     }
 }
 
-struct Callback<'a, H> {
+struct Callback<'a, H, const HANDS_OVER: bool> {
     registry: &'a FnRegistry<H>,
     expander: &'a tatara_lisp::SpannedExpander,
     globals: &'a Env,
 }
 
-impl<H: 'static> Reach<H> for Callback<'_, H> {
+impl<H: 'static, const HANDS_OVER: bool> Reach<H> for Callback<'_, H, HANDS_OVER> {
     const BLOCKS: bool = false;
+    const HANDS_OVER: bool = HANDS_OVER;
     fn registry(&self) -> &FnRegistry<H> {
         self.registry
     }
@@ -96,7 +176,9 @@ impl<H: 'static> Reach<H> for Callback<'_, H> {
     }
 }
 
-pub use park::{FindHandle, NameHandle, ParkError, Parked, ParkedFrame, ParkedHandler, ParkedValue};
+pub use park::{
+    FindHandle, NameHandle, ParkError, Parked, ParkedFrame, ParkedHandler, ParkedValue,
+};
 
 #[derive(Debug, Error)]
 pub enum VmError {
@@ -344,6 +426,9 @@ struct Frame {
     /// called from a later one, and reading the caller's tables with the
     /// callee's indices is a wrong constant or an out-of-bounds panic.
     chunk: Arc<Chunk>,
+    /// Where this frame finds the names it does not hold, when that is not the
+    /// program's globals: a closure the tree-walker made, run on the VM.
+    scope: Option<Env>,
     /// IP within `func.ops`.
     ip: usize,
     /// First local-slot index in the shared value stack — locals
@@ -395,6 +480,8 @@ pub struct Vm {
     /// Set by `do_call` when a primitive parked. Read and cleared by the
     /// run loop, which turns it into [`Progress::Blocked`].
     blocked: bool,
+    handed: Option<Value>,
+    scoped: bool,
     globals: crate::fasthash::FastMap<(usize, usize), CachedGlobal>,
     operators: (u64, [bool; crate::vm::op::Arith::COUNT]),
     entry: Option<(Arc<CompiledFn>, bool)>,
@@ -434,6 +521,13 @@ impl Vm {
         Self::bare()
     }
 
+    pub(crate) fn for_coroutine() -> Self {
+        Self {
+            scoped: true,
+            ..Self::bare()
+        }
+    }
+
     fn bare() -> Self {
         Self {
             stack: Vec::new(),
@@ -443,6 +537,8 @@ impl Vm {
             slice: 0,
             started: false,
             blocked: false,
+            handed: None,
+            scoped: false,
             globals: crate::fasthash::FastMap::default(),
             operators: (0, [false; crate::vm::op::Arith::COUNT]),
             entry: None,
@@ -581,6 +677,7 @@ impl Vm {
             func: top_func.clone(),
             func_ref: FnRef::Top,
             chunk: Arc::clone(&chunk),
+            scope: None,
             ip: 0,
             locals_base: 0,
             stack_base: top_locals,
@@ -631,6 +728,7 @@ impl Vm {
                 func: top_func,
                 func_ref: FnRef::Top,
                 chunk: Arc::clone(&chunk),
+                scope: None,
                 ip: 0,
                 locals_base: 0,
                 stack_base: top_locals,
@@ -769,7 +867,10 @@ impl Vm {
                 Op::StoreGlobal(name_idx) => {
                     let name = self.frames[frame_idx].chunk.names.get(name_idx).clone();
                     let v = self.stack.pop().ok_or(VmError::Underflow { ip: 0 })?;
-                    interp.globals().define(name, v);
+                    match &self.frames[frame_idx].scope {
+                        Some(scope) => crate::eval::assign(scope, &name, v, span)?,
+                        None => interp.globals().define(name, v),
+                    }
                 }
 
                 Op::Jmp(target) => {
@@ -834,7 +935,11 @@ impl Vm {
                         body,
                         captures: closure_captures,
                         chunk: Arc::clone(&self.frames[frame_idx].chunk),
-                        globals: interp.globals().clone(),
+                        globals: self.frames[frame_idx]
+                            .scope
+                            .as_ref()
+                            .unwrap_or_else(|| interp.globals())
+                            .clone(),
                         fn_index: fn_idx,
                     };
                     self.stack.push(Value::Foreign(Arc::new(compiled)));
@@ -1026,22 +1131,20 @@ impl Vm {
         name_idx: usize,
         span: Span,
     ) -> Result<Value, VmError> {
-        let chunk = &self.frames[frame_idx].chunk;
+        let Frame { chunk, scope, .. } = &self.frames[frame_idx];
+        let env = scope.as_ref().unwrap_or_else(|| interp.globals());
         let key = (Arc::as_ptr(chunk) as usize, name_idx);
-        let stamp = interp.globals().stamp();
+        let stamp = env.stamp();
         if let (Some(stamp), Some(hit)) = (stamp, self.globals.get(&key)) {
             if hit.stamp == stamp {
                 return Ok(hit.value.clone());
             }
         }
         let name = chunk.names.get(name_idx);
-        let value = interp
-            .globals()
-            .lookup(name)
-            .ok_or_else(|| VmError::Unbound {
-                name: name.to_string(),
-                at: span,
-            })?;
+        let value = env.lookup(name).ok_or_else(|| VmError::Unbound {
+            name: name.to_string(),
+            at: span,
+        })?;
         if let Some(stamp) = stamp {
             let pin = Arc::downgrade(chunk);
             self.globals.insert(
@@ -1115,6 +1218,12 @@ impl Vm {
             return self.invoke_compiled(cc, arity, span, tail);
         }
 
+        if let (true, Value::Closure(c)) = (R::HANDS_OVER, &callee) {
+            if let Some(cc) = compiled(c) {
+                return self.invoke_compiled(Arc::new(cc), arity, span, tail);
+            }
+        }
+
         // Branch on callee kind.
         match &callee {
             // VM-compiled closure (Foreign-tagged CompiledClosure).
@@ -1155,6 +1264,22 @@ impl Vm {
                     None
                 };
                 let result = interp.apply(&callee, args, host, span)?;
+                if let Some(v) = handed(&result) {
+                    if !R::HANDS_OVER {
+                        return Err(VmError::Eval(if R::BLOCKS {
+                            EvalError::native_fn(
+                                crate::coroutine::YIELD,
+                                "stands outside of a coroutine, so nothing takes the value",
+                                span,
+                            )
+                        } else {
+                            crate::eval::waits_in_callback(Some(crate::coroutine::YIELD), span)
+                        }));
+                    }
+                    self.handed = Some(v);
+                    self.blocked = true;
+                    return Ok(());
+                }
                 if !R::BLOCKS && Self::is_park(&result) {
                     let word = match &callee {
                         Value::NativeFn(f) => Some(&*f.name),
@@ -1204,10 +1329,14 @@ impl Vm {
         if !matches!(callee, Value::NativeFn(f) if &*f.name == "apply") {
             return None;
         }
-        let [Value::Foreign(any), mid @ .., last] = &self.stack[callee_idx + 1..] else {
+        let [f, mid @ .., last] = &self.stack[callee_idx + 1..] else {
             return None;
         };
-        let cc = any.clone().downcast::<CompiledClosure>().ok()?;
+        let cc = match f {
+            Value::Foreign(any) => any.clone().downcast::<CompiledClosure>().ok()?,
+            Value::Closure(c) if self.scoped => Arc::new(compiled(c)?),
+            _ => return None,
+        };
         let mut args = mid.to_vec();
         match last {
             Value::Nil => {}
@@ -1224,6 +1353,7 @@ impl Vm {
         span: Span,
         tail: bool,
     ) -> Result<(), VmError> {
+        let scope = (self.scoped && cc.globals.frame_depth() > 1).then(|| cc.globals.clone());
         let body = cc.body.clone();
         let required = body.params.len();
         let has_rest = body.rest.is_some();
@@ -1255,6 +1385,7 @@ impl Vm {
             f.func = body.clone();
             f.func_ref = FnRef::Table(cc.fn_index);
             f.chunk = Arc::clone(&cc.chunk);
+            f.scope = scope;
             f.ip = 0;
             f.captures = cc.captures.clone();
             crate::closed::end_slots(f.local_cells.values());
@@ -1270,6 +1401,7 @@ impl Vm {
                 func: body.clone(),
                 func_ref: FnRef::Table(cc.fn_index),
                 chunk: Arc::clone(&cc.chunk),
+                scope,
                 ip: 0,
                 locals_base,
                 stack_base,
@@ -1320,6 +1452,78 @@ impl Vm {
         }
     }
 
+    pub(crate) fn turn<H: 'static>(
+        &mut self,
+        cc: &Arc<CompiledClosure>,
+        sent: Value,
+        at: Span,
+        registry: &FnRegistry<H>,
+        expander: &tatara_lisp::SpannedExpander,
+        host: &mut H,
+    ) -> Result<Turn, EvalError> {
+        let _depth = registry
+            .meter
+            .enter(at)
+            .map_err(|e| e.in_function(cc.body.name.as_ref()))?;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            stacker::maybe_grow(
+                crate::eval::STACK_RED_ZONE,
+                crate::eval::STACK_SEGMENT,
+                || self.turn_body(cc, sent, at, registry, expander, host),
+            )
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.turn_body(cc, sent, at, registry, expander, host)
+        }
+    }
+
+    fn turn_body<H: 'static>(
+        &mut self,
+        cc: &Arc<CompiledClosure>,
+        sent: Value,
+        at: Span,
+        registry: &FnRegistry<H>,
+        expander: &tatara_lisp::SpannedExpander,
+        host: &mut H,
+    ) -> Result<Turn, EvalError> {
+        self.budget = Budget {
+            quantum: None,
+            ..registry.meter.budget
+        };
+        self.burned = registry.meter.spent();
+        self.slice = 0;
+        let chunk = Arc::clone(&cc.chunk);
+        let globals = cc.globals.outermost();
+        let mut reach = Callback::<H, true> {
+            registry,
+            expander,
+            globals: &globals,
+        };
+        let entered = if self.started {
+            self.stack.push(sent);
+            Ok(())
+        } else {
+            self.started = true;
+            let takes = usize::from(!cc.body.params.is_empty() || cc.body.rest.is_some());
+            self.stack.push(Value::Nil);
+            self.stack.extend(std::iter::once(sent).take(takes));
+            self.invoke_compiled(Arc::clone(cc), takes, at, false)
+        };
+        let outcome = entered.and_then(|()| self.run_with_handlers(&chunk, &mut reach, host));
+        registry.meter.set_spent(self.burned);
+        match outcome {
+            Ok(Progress::Done(v)) => Ok(Turn::Ended(v)),
+            Ok(Progress::Yielded | Progress::Blocked) => self
+                .handed
+                .take()
+                .map(Turn::Handed)
+                .ok_or_else(|| VmError::Deadlocked.into_eval()),
+            Err(e) => Err(e.into_eval()),
+        }
+    }
+
     fn call_back_body<H: 'static>(
         &mut self,
         cc: &Arc<CompiledClosure>,
@@ -1342,7 +1546,7 @@ impl Vm {
         self.stack.push(Value::Nil);
         self.stack.extend(args);
         let chunk = Arc::clone(&cc.chunk);
-        let mut reach = Callback {
+        let mut reach = Callback::<H, false> {
             registry,
             expander,
             globals: &cc.globals,
@@ -1505,6 +1709,11 @@ pub struct CompiledClosure {
     /// The index of `body` in `chunk.fn_table`: what a parked closure records
     /// so a chunk recompiled from the same source can rebuild it.
     pub fn_index: usize,
+}
+
+pub(crate) enum Turn {
+    Handed(Value),
+    Ended(Value),
 }
 
 #[cfg(test)]

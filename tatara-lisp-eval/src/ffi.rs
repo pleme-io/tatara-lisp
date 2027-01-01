@@ -310,7 +310,9 @@ impl<'a, H: 'static> Caller<'a, H> {
 
 fn waited_for(out: Result<Value>, at: Span) -> Result<Value> {
     match out {
-        Ok(v) if crate::vm::Vm::is_park(&v) => Err(crate::eval::waits_in_callback(None, at)),
+        Ok(v) if crate::vm::Vm::is_park(&v) || crate::vm::run::handed(&v).is_some() => {
+            Err(crate::eval::waits_in_callback(None, at))
+        }
         out => out,
     }
 }

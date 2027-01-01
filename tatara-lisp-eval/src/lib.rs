@@ -19,6 +19,7 @@ pub mod build_check;
 pub mod channel;
 mod closed;
 pub mod code;
+pub mod coroutine;
 pub mod env;
 pub mod error;
 pub mod eval;
@@ -80,6 +81,7 @@ pub fn install_full_stdlib_with<H: 'static>(interp: &mut Interpreter<H>, host: &
     install_map(interp);
     channel::install_channels(interp);
     fiber::install_fibers(interp);
+    coroutine::install_coroutines(interp);
     type_check::install_type_check(interp);
     install_lisp_stdlib_with(interp, host);
 }

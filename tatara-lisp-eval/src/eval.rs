@@ -1266,7 +1266,7 @@ pub(crate) fn eval_in<H: 'static>(
                 }
             }
             let out = eval_application(items, form.span, env, registry, expander, host)?;
-            if crate::vm::Vm::is_park(&out) {
+            if crate::vm::Vm::is_park(&out) || crate::vm::run::handed(&out).is_some() {
                 return Err(waits_in_callback(items[0].as_symbol(), form.span));
             }
             Ok(out)
@@ -2639,8 +2639,12 @@ fn sf_set<H: 'static>(
         .as_symbol()
         .ok_or_else(|| EvalError::bad_form("set!", "first arg must be a symbol", items[1].span))?;
     let v = eval_in(env, registry, expander, &items[2], host)?;
+    assign(env, name, v, items[1].span).map(|()| Value::Nil)
+}
+
+pub(crate) fn assign(env: &Env, name: &str, v: Value, at: Span) -> Result<()> {
     if env.set(name, v) {
-        Ok(Value::Nil)
+        Ok(())
     } else if let (true, Some(seal)) = (env.is_sealed_binding(name), env.seal()) {
         // Distinguishes a sealed write from an unbound name. The seal carries
         // its own reason, so this raise site does not assume which boundary
@@ -2649,10 +2653,10 @@ fn sf_set<H: 'static>(
         Err(EvalError::SetSealed {
             name: name.into(),
             seal,
-            at: items[1].span,
+            at,
         })
     } else {
-        Err(EvalError::unbound(name, items[1].span))
+        Err(EvalError::unbound(name, at))
     }
 }
 

@@ -687,6 +687,7 @@ impl<H: 'static> Decoder<'_, H> {
             local_cells.insert(*slot, self.cell(*number)?);
         }
         Ok(Frame {
+            scope: None,
             func,
             func_ref: frame.func,
             chunk: Arc::clone(self.chunk),

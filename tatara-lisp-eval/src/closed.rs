@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::env::{Env, Frame};
@@ -118,6 +118,9 @@ struct Walk<'a> {
     seen: Vec<Seen>,
     index: HashMap<At, usize>,
     edges: Vec<usize>,
+    near: VecDeque<usize>,
+    wide: VecDeque<usize>,
+    searching: bool,
     steps: usize,
 }
 
@@ -133,6 +136,9 @@ impl<'a> Walk<'a> {
             seen: Vec::new(),
             index: HashMap::new(),
             edges: Vec::new(),
+            near: VecDeque::new(),
+            wide: VecDeque::new(),
+            searching: false,
             steps: usize::MAX,
         };
         walk.note(root);
@@ -144,15 +150,45 @@ impl<'a> Walk<'a> {
             return false;
         }
         walk.steps = limit;
-        let mut next = 1;
-        while next < walk.seen.len() {
+        walk.searching = true;
+        for i in 1..walk.seen.len() {
+            walk.queue(i);
+        }
+        while walk.steps > 0 {
+            let Some(next) = walk.near.pop_front().or_else(|| walk.wide.pop_front()) else {
+                break;
+            };
             walk.open(next);
-            if walk.steps == 0 {
+        }
+        if walk.steps == 0 {
+            walk.all_that_reach_the_root_are_explained()
+        } else {
+            !walk.root_is_live()
+        }
+    }
+
+    fn all_that_reach_the_root_are_explained(&self) -> bool {
+        let mut holders = vec![Vec::new(); self.seen.len()];
+        for (i, seen) in self.seen.iter().enumerate() {
+            for &reached in &self.edges[seen.out.0..seen.out.1] {
+                holders[reached].push(i);
+            }
+        }
+        let mut reaches = vec![false; self.seen.len()];
+        reaches[0] = true;
+        let mut todo = vec![0];
+        while let Some(i) = todo.pop() {
+            if !self.explained(i) {
                 return false;
             }
-            next += 1;
+            for &holder in &holders[i] {
+                if !reaches[holder] {
+                    reaches[holder] = true;
+                    todo.push(holder);
+                }
+            }
         }
-        !walk.root_is_live()
+        true
     }
 
     fn explained(&self, i: usize) -> bool {
@@ -189,6 +225,14 @@ impl<'a> Walk<'a> {
         }
     }
 
+    fn queue(&mut self, i: usize) {
+        if matches!(self.seen[i].node, Node::List(_) | Node::Map(_)) {
+            self.wide.push_back(i);
+        } else {
+            self.near.push_back(i);
+        }
+    }
+
     fn note(&mut self, node: Node) -> usize {
         let i = self.seen.len();
         self.seen.push(Seen {
@@ -197,6 +241,9 @@ impl<'a> Walk<'a> {
             found: 0,
             out: (0, 0),
         });
+        if self.searching {
+            self.queue(i);
+        }
         if i == FEW {
             self.index = self
                 .seen

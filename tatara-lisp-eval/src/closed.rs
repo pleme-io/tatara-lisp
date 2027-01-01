@@ -120,6 +120,7 @@ struct Walk<'a> {
     edges: Vec<usize>,
     near: VecDeque<usize>,
     wide: VecDeque<usize>,
+    searching: bool,
     steps: usize,
 }
 
@@ -137,11 +138,10 @@ impl<'a> Walk<'a> {
             edges: Vec::new(),
             near: VecDeque::new(),
             wide: VecDeque::new(),
+            searching: false,
             steps: usize::MAX,
         };
         walk.note(root);
-        walk.near.clear();
-        walk.wide.clear();
         walk.open(0);
         if walk.explained(0) {
             return true;
@@ -150,6 +150,10 @@ impl<'a> Walk<'a> {
             return false;
         }
         walk.steps = limit;
+        walk.searching = true;
+        for i in 1..walk.seen.len() {
+            walk.queue(i);
+        }
         while walk.steps > 0 {
             let Some(next) = walk.near.pop_front().or_else(|| walk.wide.pop_front()) else {
                 break;
@@ -221,19 +225,25 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn note(&mut self, node: Node) -> usize {
-        let i = self.seen.len();
-        if matches!(node, Node::List(_) | Node::Map(_)) {
+    fn queue(&mut self, i: usize) {
+        if matches!(self.seen[i].node, Node::List(_) | Node::Map(_)) {
             self.wide.push_back(i);
         } else {
             self.near.push_back(i);
         }
+    }
+
+    fn note(&mut self, node: Node) -> usize {
+        let i = self.seen.len();
         self.seen.push(Seen {
             at: node.at(),
             node,
             found: 0,
             out: (0, 0),
         });
+        if self.searching {
+            self.queue(i);
+        }
         if i == FEW {
             self.index = self
                 .seen

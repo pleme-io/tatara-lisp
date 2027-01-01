@@ -98,6 +98,18 @@ enum Items {
 #[derive(Clone)]
 pub struct List(Items);
 
+impl Drop for List {
+    fn drop(&mut self) {
+        let plain = match &self.0 {
+            Items::Few(xs) => !xs.iter().any(crate::deep::nests),
+            Items::Many(_) => false,
+        };
+        if !plain {
+            crate::deep::release(std::mem::replace(&mut self.0, Items::Few(Vec::new())));
+        }
+    }
+}
+
 impl Default for List {
     fn default() -> Self {
         List(Items::Few(Vec::new()))
@@ -199,12 +211,12 @@ impl List {
     /// shape a fold builds with — appends one element at a time. Measured on
     /// that fold at 40k elements (release): 1.48 s concatenating every
     /// time, 0.18 s with this path.
-    pub fn append(&mut self, other: List) {
+    pub fn append(&mut self, mut other: List) {
         if self.is_empty() {
             *self = other;
             return;
         }
-        match other.0 {
+        match std::mem::replace(&mut other.0, Items::Few(Vec::new())) {
             Items::Few(xs) => self.extend(xs),
             Items::Many(t) if t.nodes.len() <= FEW_ITEMS => self.extend(t.nodes),
             Items::Many(t) => {
@@ -382,8 +394,8 @@ impl<'a> IntoIterator for &'a List {
 impl IntoIterator for List {
     type Item = Value;
     type IntoIter = IntoIter;
-    fn into_iter(self) -> Self::IntoIter {
-        match self.0 {
+    fn into_iter(mut self) -> Self::IntoIter {
+        match std::mem::replace(&mut self.0, Items::Few(Vec::new())) {
             Items::Few(xs) => IntoIter::Few(xs.into_iter()),
             Items::Many(t) => IntoIter::Many(t.nodes.into_iter()),
         }
@@ -409,6 +421,18 @@ enum Entries {
 /// `HashMap` it replaces.
 #[derive(Clone)]
 pub struct Map(Entries);
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        let plain = match &self.0 {
+            Entries::Few(rows) => !rows.iter().any(|(_, v)| crate::deep::nests(v)),
+            Entries::Many(_) => false,
+        };
+        if !plain {
+            crate::deep::release(std::mem::replace(&mut self.0, Entries::Few(Vec::new())));
+        }
+    }
+}
 
 impl Default for Map {
     fn default() -> Self {
@@ -559,8 +583,8 @@ impl ExactSizeIterator for MapIntoIter {}
 impl IntoIterator for Map {
     type Item = (MapKey, Value);
     type IntoIter = MapIntoIter;
-    fn into_iter(self) -> Self::IntoIter {
-        match self.0 {
+    fn into_iter(mut self) -> Self::IntoIter {
+        match std::mem::replace(&mut self.0, Entries::Few(Vec::new())) {
             Entries::Few(rows) => MapIntoIter::Few(rows.into_iter()),
             Entries::Many(t) => MapIntoIter::Many(t.nodes.into_iter()),
         }

@@ -20,6 +20,7 @@ pub mod channel;
 mod closed;
 pub mod code;
 pub mod coroutine;
+mod deep;
 pub mod env;
 pub mod error;
 pub mod eval;

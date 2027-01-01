@@ -49,6 +49,16 @@ impl ValueCell {
     }
 }
 
+impl Drop for ValueCell {
+    fn drop(&mut self) {
+        if let Ok(held) = self.0.get_mut() {
+            if crate::deep::nests(held) {
+                crate::deep::release(std::mem::replace(held, Value::Nil));
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Node {
     Scope(Arc<Frame>),

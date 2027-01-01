@@ -1074,7 +1074,7 @@ pub(crate) fn prim_sub<H: 'static>(args: &[Value], _h: &mut H, sp: Span) -> Resu
             }
             NumVal::F(n) => {
                 if !saw_float {
-                    acc_f = (acc_i as f64) - n;
+                    acc_f = if acc_i == 0 { -n } else { (acc_i as f64) - n };
                     saw_float = true;
                 } else {
                     acc_f -= n;

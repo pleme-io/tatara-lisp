@@ -74,3 +74,13 @@ fn an_integer_fold_still_refuses_what_does_not_fit() {
         assert_eq!(held, !src.contains('.'), "{src}");
     }
 }
+
+#[test]
+fn an_exact_zero_has_no_sign_so_taking_from_it_flips_the_sign() {
+    float("(- 0 0.0)", -0.0);
+    float("(- 0 (- 0 0.0))", 0.0);
+    float("(- 0 2.5)", -2.5);
+    float("(- 0.0 0.0)", 0.0);
+    float("(- 3 3.0)", 0.0);
+    int("(- 0 7)", -7);
+}

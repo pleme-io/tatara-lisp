@@ -235,6 +235,33 @@ fn a_scope_is_freed_when_its_call_ends_whatever_holds_its_functions() {
 }
 
 #[test]
+fn a_scope_is_freed_in_a_fork_and_when_a_function_it_was_given_makes_the_call() {
+    let mut kept = Vec::new();
+    for on in BOTH {
+        for forked in [false, true] {
+            for (name, define) in SHAPES {
+                let parent = Program::new(on);
+                let mut p = if forked { parent.fork() } else { parent };
+                p.run(HELPERS);
+                p.run(define);
+                p.run(
+                    "(define (again n f) (if (= n 0) 0 (begin (f n) (again (- n 1) f)))) \
+                     (define (one i) (step))",
+                );
+                p.run(&format!("(again {CALLS} one)"));
+                let live = CALLS - p.freed();
+                if live > 0 {
+                    kept.push(format!(
+                        "{on:?}, forked {forked}: {name}: {live} of {CALLS} scopes still live"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(kept.is_empty(), "\n{}", kept.join("\n"));
+}
+
+#[test]
 fn a_loop_of_last_calls_holds_a_bounded_number_of_dead_scopes() {
     for on in BOTH {
         let mut p = Program::new(on);
